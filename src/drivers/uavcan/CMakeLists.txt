@@ -91,6 +91,7 @@ message(STATUS "[UAVCAN] config_uavcan_num_ifaces='${config_uavcan_num_ifaces}'"
 string(TOUPPER "${PX4_PLATFORM}" OS_UPPER)
 string(TOUPPER "${UAVCAN_DRIVER}" UAVCAN_DRIVER_UPPER)
 string(TOUPPER "${UAVCAN_CAN_IMPL}" UAVCAN_CAN_IMPL_UPPER)
+
 add_definitions(
 	-DUAVCAN_${UAVCAN_DRIVER_UPPER}_${OS_UPPER}=1
 	-DUAVCAN_${UAVCAN_DRIVER_UPPER}_NUM_IFACES=${config_uavcan_num_ifaces}

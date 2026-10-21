@@ -272,9 +272,10 @@ hpm_boardinitialize(void)
 	// led_off(LED_RED);
 	// led_off(LED_GREEN);
 	// led_off(LED_BLUE);
-#if defined(CONFIG_HPM_SDXC0) || defined(CONFIG_HPM_SDXC1)
-	hpm_sdioinitialize();
-#endif
+
+	/* The HPM6E00 SoC does not support SDHC, so SD card is driven over SPI5. */
+	hpm_mmcsd_spi_initialize();
+
 	return 0;
 }
 

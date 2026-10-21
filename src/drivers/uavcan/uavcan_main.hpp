@@ -198,7 +198,24 @@ class UavcanNode : public px4::ScheduledWorkItem, public ModuleParams
 	 *  1000000/200
 	 */
 
-	static constexpr unsigned RxQueueLenPerIface	= FramePerMSecond * ScheduleIntervalMs; // At
+	/*
+	 * RX queue sizing.
+	 *
+	 * The naive formula  FramePerMSecond * ScheduleIntervalMs  accounts only
+	 * for hardware RX frames.  In practice the same queue also receives
+	 * loopback frames (every completed TX pushes one), which roughly
+	 * doubles the peak arrival rate during heavy broadcast traffic
+	 * (NodeStatus / TimeSync / GetNodeInfo / Log messages, etc.).
+	 *
+	 * The default 20 (3 ms × ~6.7 kHz) is tight enough that bursts of
+	 * broadcast activity trigger occasional registerOverflow() and show up
+	 * as "RX queue overflow" in `uavcan status`.  Bump it to 64 — matches
+	 * the driver's MaxRxQueueCapacity limit and gives the consumer task
+	 * enough headroom to drain before the next poll cycle.
+	 *
+	 * Memory cost: 64 slots × 32 bytes ≈ 2 KiB per iface.
+	 */
+	static constexpr unsigned RxQueueLenPerIface	= 64; // FramePerMSecond * ScheduleIntervalMs;
 
 public:
 	typedef UAVCAN_DRIVER::CanInitHelper<RxQueueLenPerIface> CanInitHelper;

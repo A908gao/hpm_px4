@@ -123,7 +123,7 @@ constexpr px4_spi_bus_t px4_spi_buses[SPI_BUS_MAX_BUS_ITEMS] = {
 #endif
 #ifdef CONFIG_HPM_SPI5
 	initSPIBus(SPI::Bus::SPI5, {
-		initSPIDevice(SPIDEV_FLASH(1), SPI::CS{GPIO::PortB, GPIO::Pin5}),
+		initSPIDevice(SPIDEV_MMCSD(0), SPI::CS{GPIO::PortB, GPIO::Pin5}),
 	}),
 #endif
 #ifdef CONFIG_HPM_SPI7

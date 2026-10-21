@@ -1,3 +1,8 @@
+/* DShot driver (ISR + trigger + telemetry decode) and MCAN/UAVCAN driver:
+ * keep off the XPI flash fetch path to avoid cache-miss stalls on the
+ * timing-critical frame path */
+*libarch_dshot.a:*(.text .text* .rodata .rodata*)
+*libuavcan_hpmicro_mcan_driver.a:*(.text .text* .rodata .rodata*)
 *(.text.*Ekf*)
 *(.text.*EKF*)
 *(.text.ekf2_main*)

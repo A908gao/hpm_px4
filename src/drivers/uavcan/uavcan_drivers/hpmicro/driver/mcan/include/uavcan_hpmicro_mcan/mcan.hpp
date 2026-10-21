@@ -14,24 +14,56 @@ namespace uavcan_hpmicro_mcan
 {
 	namespace hpmicro_mcan
 	{
-	/**
-	 * MCANx register sets
+	/*
+	 * Per-instance table.  Each entry is compiled in iff the matching
+	 // CONFIG_HPM_CANx Kconfig option is enabled — that's the single source
+	 * of truth for which MCANs this driver should talk to.  Add a new MCAN
+	 * by adding an entry here and one block in uc_hpmicro_mcan.cpp's
+	 * initOnce() for IRQ attachment; remove one by deleting both.
 	 */
-	MCAN_Type *const Can[UAVCAN_HPMICRO_NUM_IFACES] = {
-		reinterpret_cast<MCAN_Type *>(HPM_MCAN0)
-	#if UAVCAN_HPMICRO_NUM_IFACES > 1
-		,
-		reinterpret_cast<MCAN_Type *>(HPM_MCAN1)
-	#endif
-	#if UAVCAN_HPMICRO_NUM_IFACES > 2
-		,
-		reinterpret_cast<MCAN_Type *>(HPM_MCAN2)
-	#endif
-	#if UAVCAN_HPMICRO_NUM_IFACES > 3
-		,
-		reinterpret_cast<MCAN_Type *>(HPM_MCAN3)
-	#endif
+	MCAN_Type *const Can[] = {
+#if defined(HPM_MCAN0) && CONFIG_HPM_CAN0
+		reinterpret_cast<MCAN_Type *>(HPM_MCAN0),
+#endif
+#if defined(HPM_MCAN1) && CONFIG_HPM_CAN1
+		reinterpret_cast<MCAN_Type *>(HPM_MCAN1),
+#endif
+#if defined(HPM_MCAN2) && CONFIG_HPM_CAN2
+		reinterpret_cast<MCAN_Type *>(HPM_MCAN2),
+#endif
+#if defined(HPM_MCAN3) && CONFIG_HPM_CAN3
+		reinterpret_cast<MCAN_Type *>(HPM_MCAN3),
+#endif
+#if defined(HPM_MCAN4) && CONFIG_HPM_CAN4
+		reinterpret_cast<MCAN_Type *>(HPM_MCAN4),
+#endif
+#if defined(HPM_MCAN5) && CONFIG_HPM_CAN5
+		reinterpret_cast<MCAN_Type *>(HPM_MCAN5),
+#endif
+#if defined(HPM_MCAN6) && CONFIG_HPM_CAN6
+		reinterpret_cast<MCAN_Type *>(HPM_MCAN6),
+#endif
+#if defined(HPM_MCAN7) && CONFIG_HPM_CAN7
+		reinterpret_cast<MCAN_Type *>(HPM_MCAN7),
+#endif
 	};
+
+	constexpr unsigned int CanCount = sizeof(Can) / sizeof(Can[0]);
+
+	/*
+	 * Map a MCAN base address to its index in Can[].  Used by the IRQ
+	 * handlers to figure out which iface their events belong to without
+	 * hardcoding MCAN instance → iface-index mappings per board.
+	 */
+	inline int findCanIndex(MCAN_Type *base)
+	{
+		for (unsigned int i = 0; i < CanCount; ++i) {
+			if (Can[i] == base) {
+				return static_cast<int>(i);
+			}
+		}
+		return -1;
+	}
 }
 constexpr unsigned long M_CAN_ID_TYPE_EXTENDED_BIT = (1U << 30); /* use_ext_id position in MCAN frame word 0 */
 constexpr unsigned long M_CAN_RTR_BIT              = (1U << 29); /* rtr position */
@@ -145,12 +177,17 @@ class CanIface : public uavcan::ICanIface, uavcan::Noncopyable
 		uavcan::MonotonicTime deadline;
 		uavcan::CanFrame frame;
 		uavcan::uint8_t index;
+		uavcan::uint8_t hardware_index;
 		bool pending;
+		bool cancel_requested;
 		bool loopback;
 		bool abort_on_error;
 
 		TxItem()
-			: pending(false)
+			: index(0)
+			, hardware_index(0)
+			, pending(false)
+			, cancel_requested(false)
 			, loopback(false)
 			, abort_on_error(false)
 		{ }
@@ -165,23 +202,36 @@ class CanIface : public uavcan::ICanIface, uavcan::Noncopyable
 	enum { NumFilters     = MCAN_STD_FILTER_ELEM_COUNT + MCAN_EXT_FILTER_ELEM_COUNT };
 
 	RxQueue rx_queue_;
-	MCAN_Type *const can_;
+	/*
+	 * The peripheral base address is fixed at construction time for
+	 * simple builds (one MCAN per iface).  When the driver is configured
+	 * to use a different MCAN instance than the default `Can[0]`, the
+	 * init() helper reassigns this pointer using `select_can()`.  The
+	 * pointer is therefore NOT const — see CanIface::select_can().
+	 */
+	MCAN_Type *can_;
 	mcan_config_t can_config_;
 	mcan_filter_elem_t std_filters_[MCAN_STD_FILTER_ELEM_COUNT];
 	mcan_filter_elem_t ext_filters_[MCAN_EXT_FILTER_ELEM_COUNT];
 	uavcan::uint64_t error_cnt_;
+	/*
+	 * error_cnt_ decomposition (read by getErrorCount()):
+	 *   error_cnt_ = lost_rx_frames_ + timed_out_tx_cnt_
+	 * Note that served_aborts_cnt_ is tracked separately because abort-on-error
+	 * frames are a protocol-mandated behaviour (the uavcan stack sets
+	 * CanIOFlagAbortOnError on every broadcast), not a driver fault.
+	 */
+	uavcan::uint32_t lost_rx_frames_;
+	uavcan::uint32_t timed_out_tx_cnt_;
 	uavcan::uint32_t served_aborts_cnt_;
 	BusEvent &update_event_;
 	TxItem pending_tx_[NumTxMailboxes];
 	uavcan::uint8_t peak_tx_mailbox_index_;
 	const uavcan::uint8_t self_index_;
 	bool had_activity_;
-	/**
-	 * Software FIFO to track the transmission order of SECONDARY BUF frames.
-	 * Since the TX interrupt only signals "a frame was sent" without indicating which
-	 * mailbox slot completed, we record the slot index at send() time and dequeue
-	 * in FIFO order on each TX interrupt to identify the corresponding TxItem.
-	 */
+	bool bus_off_logged_;             /*!< log "bus-off" only once per session */
+	/* Tracks occupied software slots. TX event markers identify the exact slot;
+	 * cancellation must retain it until hardware completion has been resolved. */
 	uavcan::uint8_t tx_fifo_[NumTxMailboxes];  ///< Circular buffer storing pending_tx_ slot indices
 	uavcan::uint8_t tx_fifo_head_;             ///< Dequeue pointer
 	uavcan::uint8_t tx_fifo_tail_;             ///< Enqueue pointer
@@ -189,9 +239,24 @@ class CanIface : public uavcan::ICanIface, uavcan::Noncopyable
 	/* Counter incremented on every TX interrupt, for debug purposes */
 	volatile uavcan::uint32_t tx_irq_cnt_;
 	uavcan::uint32_t bitrate_;
+	uavcan::uint64_t last_tx_ts_usec_;
+	/*
+	 * Cached fields needed by mcan_ts_to_us() to convert a hardware
+	 * timestamp into microseconds.  Populated in init() from
+	 * can_config_.  ahb_freq_hz is the peripheral bus clock feeding
+	 * the TSU; for the PTPC timebase path (which is the one we use) it
+	 * is unused at runtime but still kept here so the helper remains
+	 * mode-agnostic.
+	 */
+	uavcan::uint32_t ts_counter_prescaler_;
+	uavcan::uint32_t ts_tsu_prescaler_;
+	uavcan::uint32_t ts_ahb_freq_hz_;
 	/** Scratch buffer for reading TX event FIFO entries. */
 	mcan_tx_event_fifo_elem_t tx_evt_;
 	int computeTimings(uavcan::uint32_t target_bitrate, Timings &out_timings);
+
+	void txFifoRemove(uavcan::uint8_t slot);
+	void requestTxCancellation(uavcan::uint8_t slot, bool timed_out);
 
 	virtual uavcan::int16_t send(const uavcan::CanFrame &frame, uavcan::MonotonicTime tx_deadline,
 				     uavcan::CanIOFlags flags);
@@ -207,6 +272,27 @@ class CanIface : public uavcan::ICanIface, uavcan::Noncopyable
 	uint32_t init_can_clock(MCAN_Type *ptr);
 
 public:
+	/*
+	 * Read-only accessor for the IRQ dispatcher so it can map an MCAN
+	 * base address back to the iface that owns it.
+	 */
+	MCAN_Type *get_can() const { return can_; }
+
+	/**
+	 * Convert an M_CAN hardware timestamp into microseconds.  See the
+	 * matching free function in the .cpp for the three modes handled.
+	 */
+	uavcan::uint64_t mcan_ts_to_us(const mcan_timestamp_value_t &ts) const;
+
+	/*
+	 * Reassign the underlying peripheral.  Must be called exactly once,
+	 * before init(), to bind this iface to a non-default MCAN instance
+	 * (e.g. MCAN4 when only one iface is enabled and the user wants the
+	 * MCAN4 pins instead of MCAN0's).  After init() the pointer is
+	 * effectively read-only.
+	 */
+	void select_can(MCAN_Type *can) { can_ = can; }
+
 	enum { MaxRxQueueCapacity = 64 };
 
 	enum OperatingMode {
@@ -219,15 +305,22 @@ public:
 		: rx_queue_(rx_queue_buffer, rx_queue_capacity)
 		, can_(can)
 		, error_cnt_(0)
+		, lost_rx_frames_(0)
+		, timed_out_tx_cnt_(0)
 		, served_aborts_cnt_(0)
 		, update_event_(update_event)
 		, peak_tx_mailbox_index_(0)
 		, self_index_(self_index)
 		, had_activity_(false)
+		, bus_off_logged_(false)
 		, tx_fifo_head_(0)
 		, tx_fifo_tail_(0)
 		, tx_fifo_len_(0)
 		, tx_irq_cnt_(0)
+		, last_tx_ts_usec_(0ULL)
+		, ts_counter_prescaler_(0)
+		, ts_tsu_prescaler_(0)
+		, ts_ahb_freq_hz_(0)
 	{
 		UAVCAN_ASSERT(self_index_ < UAVCAN_HPMICRO_NUM_IFACES);
 		bitrate_ = 0;
@@ -245,22 +338,26 @@ public:
 	/** Cache the bitrate so RX timestamping can convert M_CAN bit-tick timestamps to µs. */
 	void set_bitrate(uavcan::uint32_t bitrate) { bitrate_ = bitrate; }
 
-	/** TX event FIFO event handler (called from IRQ). Drains all pending TX events. */
-	void handleTxInterrupt();
+	/** TX event FIFO event handler (called from IRQ). */
+	void handleTxInterrupt(uavcan::uint8_t message_marker, uavcan::uint64_t tx_ts_usec);
+
+	/** Drain TX events before reclaiming cancelled slots. Requires IRQ exclusion. */
+	void serviceTxCompletions();
 
 	/** RX FIFO event handler (called from IRQ). Drains all pending RX messages. */
 	void handleRxInterrupt(uavcan::uint8_t iface_index);
 
+	void handleError(const mcan_protocol_status_t &ps, const mcan_error_count_t &ec,
+			   uavcan::uint32_t lost_frames);
+
 	void handleBusOff();
 
 	/**
-	 * This method is used to count errors and abort transmission on error if necessary.
-	 * This functionality used to be implemented in the SCE interrupt handler, but that approach was
-	 * generating too much processing overhead, especially on disconnected interfaces.
-	 *
-	 * Should be called from RX ISR, TX ISR, and select(); interrupts must be enabled.
+	 * Periodic error maintenance and rearming of coalesced protocol error IRQs.
+	 * Called from select() with interrupts excluded.
 	 */
 	void pollErrorFlagsFromISR();
+	bool tryRecoverFromBusOff();   /*!< Manual CCCR.INIT dance (no CCCR.BOC on HPM6E80) */
 
 	void discardTimedOutTxMailboxes(uavcan::MonotonicTime current_time);
 
@@ -285,6 +382,20 @@ public:
 	 * See @ref uavcan::CanIOFlagAbortOnError.
 	 */
 	uavcan::uint32_t getVoluntaryTxAbortCount() const { return served_aborts_cnt_; }
+
+	/**
+	 * Number of RX frames dropped because the M_CAN RX FIFO 0 was full at the
+	 * moment a new frame arrived.  Indicates either a too-shallow FIFO
+	 * configuration or that the RX ISR is being starved.
+	 */
+	uavcan::uint32_t getLostRxFrameCount() const { return lost_rx_frames_; }
+
+	/**
+	 * Number of TX frames dropped because their tx_deadline expired before the
+	 * driver could transmit them.  Counts only frames that were already accepted
+	 * into the software FIFO; frames rejected at send() time are not counted.
+	 */
+	uavcan::uint32_t getTimedOutTxCount() const { return timed_out_tx_cnt_; }
 
 	/**
 	 * Returns the number of frames pending in the RX queue.
@@ -323,6 +434,18 @@ class CanDriver : public uavcan::ICanDriver, uavcan::Noncopyable
 #if UAVCAN_HPMICRO_NUM_IFACES > 3
 	CanIface if3_;
 #endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 4
+	CanIface if4_;
+#endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 5
+	CanIface if5_;
+#endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 6
+	CanIface if6_;
+#endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 7
+	CanIface if7_;
+#endif
 	uint8_t num_ifaces_ = 0;
 	uint32_t enabledInterfaces_;
 
@@ -345,6 +468,18 @@ public:
 #endif
 #if UAVCAN_HPMICRO_NUM_IFACES > 3
 		, if3_(hpmicro_mcan::Can[3], update_event_, 3, rx_queue_storage[3], RxQueueCapacity)
+#endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 4
+		, if4_(hpmicro_mcan::Can[4], update_event_, 4, rx_queue_storage[4], RxQueueCapacity)
+#endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 5
+		, if5_(hpmicro_mcan::Can[5], update_event_, 5, rx_queue_storage[5], RxQueueCapacity)
+#endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 6
+		, if6_(hpmicro_mcan::Can[6], update_event_, 6, rx_queue_storage[6], RxQueueCapacity)
+#endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 7
+		, if7_(hpmicro_mcan::Can[7], update_event_, 7, rx_queue_storage[7], RxQueueCapacity)
 
 #endif
 		, num_ifaces_(UAVCAN_HPMICRO_NUM_IFACES)

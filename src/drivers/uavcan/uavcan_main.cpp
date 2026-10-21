@@ -707,7 +707,15 @@ UavcanNode::Run()
 			PX4_ERR("CAN driver init failed %i", can_init_res);
 
 		} else {
-			_instance->init(node_id, can->driver.updateEvent());
+			const int node_init_res = _instance->init(node_id, can->driver.updateEvent());
+
+			if (node_init_res < 0) {
+				PX4_ERR("UavcanNode init failed %i (Node.start() returned %i — "
+					"NodeStatusProvider, DataTypeInfoProvider, Logger, RestartRequestServer "
+					"or TransportStatsProvider failed to start; spinOnce() will be "
+					"no-op until fixed)", node_init_res, node_init_res);
+				return;
+			}
 
 			_node_init = true;
 		}
@@ -1104,6 +1112,19 @@ UavcanNode::print_info()
 			printf("\tIO errors: %" PRIu64 "\n", iface_perf_cnt.errors);
 			printf("\tRX frames: %" PRIu64 "\n", iface_perf_cnt.frames_rx);
 			printf("\tTX frames: %" PRIu64 "\n", iface_perf_cnt.frames_tx);
+
+#if defined(UAVCAN_CAN_IMPL_MCAN)
+			/*
+			 * HPMicro MCAN-specific breakdown.  Cast is safe because the
+			 * driver is wired in via UAVCAN_DRIVER, which is the same
+			 * uavcan_hpmicro_mcan namespace.
+			 */
+			auto *mcan_iface = static_cast<UAVCAN_DRIVER::CanIface *>(iface);
+			printf("\t  RX FIFO lost (HW): %" PRIu32 "\n", mcan_iface->getLostRxFrameCount());
+			printf("\t  RX queue overflow: %" PRIu32 "\n", mcan_iface->getRxQueueOverflowCount());
+			printf("\t  TX timed out: %" PRIu32 "\n", mcan_iface->getTimedOutTxCount());
+			printf("\t  TX abort_on_err: %" PRIu32 "\n", mcan_iface->getVoluntaryTxAbortCount());
+#endif
 		}
 	}
 

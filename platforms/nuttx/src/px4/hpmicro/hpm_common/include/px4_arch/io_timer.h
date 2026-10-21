@@ -86,6 +86,7 @@ typedef struct io_timers_t {
 	uint32_t	trgm_base;
 	uint32_t	clock_name;
 	uint32_t	vectorno;
+	uint8_t		trgm_output;	/* PWMv2 only: TRGM output index used to software-toggle reload trigger */
 } io_timers_t;
 
 typedef struct io_timers_channel_mapping_element_t {
@@ -132,7 +133,6 @@ typedef struct bdshot_sample_timer_t {
 typedef void (*channel_handler_t)(void *context, const io_timers_t *timer, uint32_t chan_index,
 				  const timer_io_channels_t *chan,
 				  hrt_abstime isrs_time, uint16_t isrs_rcnt);
-
 
 /* supplied by board-specific code */
 __EXPORT extern const io_timers_t io_timers[MAX_IO_TIMERS];

@@ -32,6 +32,7 @@
  ****************************************************************************/
 
 #include <px4_arch/io_timer_hw_description.h>
+#include "hpm_soc.h"
 
 
 constexpr io_timers_t io_timers[MAX_IO_TIMERS] = {
@@ -39,6 +40,14 @@ constexpr io_timers_t io_timers[MAX_IO_TIMERS] = {
 	initIOTimer(Timer::PWM1),
 	// initIOTimer(Timer::PWM2),
 	// initIOTimer(Timer::PWM3),
+};
+
+/* Bidirectional DShot oversampling sample clocks, one per PWM module.
+ * GPTMR0 is taken by the NuttX OS timer and GPTMR1 by the HRT, so the
+ * capture samplers run on GPTMR2/GPTMR3 (channel 0, DMA on reload). */
+constexpr bdshot_sample_timer_t bdshot_sample_timers[MAX_IO_TIMERS] = {
+	{ HPM_GPTMR2_BASE, 0, clock_gptmr2, HPM_DMA_SRC_GPTMR2_0 },	/* PWM0 */
+	{ HPM_GPTMR3_BASE, 0, clock_gptmr3, HPM_DMA_SRC_GPTMR3_0 },	/* PWM1 */
 };
 
 constexpr timer_io_channels_t timer_io_channels[MAX_TIMER_IO_CHANNELS] = {

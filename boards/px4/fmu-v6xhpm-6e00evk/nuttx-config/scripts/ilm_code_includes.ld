@@ -38,7 +38,11 @@
 *(.text.dma_mgr_isr_handler)
 *(.text.hpm_dmainterrupt)
 *(.text.hpm_gpio_interrupt)
-*uorb_msgs.a:*(.text .text* .rodata .rodata*)
+*uorb_msgs.a:*(.text .text*)
+/* The 18 KiB compressed format dictionary serves listener/log-format parsing,
+ * not uORB publication/copy. Keep topic metadata here, but leave that cold
+ * dictionary in flash rather than occupying instruction-local memory. */
+*uorb_msgs.a:*(EXCLUDE_FILE (*uORBMessageFieldsGenerated.cpp.obj) .rodata*)
 *work_queue.a:*(.text .text*)
 *(*.text.l1c_dc_invalidate)
 *(*.text.l1c_dc_writeback)
@@ -92,3 +96,33 @@
 *(.text.oneshot_callback)
 
 *(.text.*estimator*)
+
+/* Small CPU hot paths: prioritize code called for each MAVLink stream and
+ * parameter read. Keep whole modules in AXI SRAM to preserve ILM headroom. */
+*modules__mavlink.a:*(.text._ZN13MavlinkStream6update*)
+*modules__mavlink.a:*(.text._ZN7Mavlink16update_rate_mult*)
+*modules__mavlink.a:*(.text._ZN7Mavlink10send_bytes*)
+*modules__mavlink.a:*(.text.mavlink_get_msg_entry)
+*modules__mavlink.a:*(.text.mavlink_update_checksum)
+/* Every configured stream is queried on each TX pass. Its virtual dispatch
+ * also reads a vtable: code-only placement leaves that lookup on XIP flash. */
+*modules__mavlink.a:*(.text.*8get_sizeEv .text.*12get_size_avgEv .text.*10const_rateEv)
+*modules__mavlink.a:*(.rodata._ZTV*MavlinkStream*)
+*modules__mavlink.a:*(.rodata.*mavlink_message_crcs*)
+*parameters.a:*(.text.param_get)
+*parameters.a:*(.text.param_type)
+*parameters.a:*(.text.param_name)
+*parameters.a:*(.text._ZL19param_find_internal*)
+*parameters.a:*(.text._ZNK18DynamicSparseLayer3get*)
+*parameters.a:*(.text._ZNK10ConstLayer3get*)
+
+/* I2C transactions currently recalculate their timing at every transfer. */
+*(.text.clock_get_frequency)
+*(.text.i2c_configure_timing)
+
+/* Oversampled BDSHOT: keep the accepted per-sample decoder unchanged, but
+ * execute its hot path locally. The extractor may be inlined into the decoder. */
+*libarch_dshot.a:*(.text.bdshot_extract_all* .text.bdshot_decode_oversample*)
+*libarch_dshot.a:*(.text.decode_candidate_start* .text.decode_telemetry_packet*)
+*libarch_dshot.a:*(.text.bdshot_gcr_to_period* .text.nibbles_from_mapped*)
+*libarch_dshot.a:*(.rodata.CSWTCH*)

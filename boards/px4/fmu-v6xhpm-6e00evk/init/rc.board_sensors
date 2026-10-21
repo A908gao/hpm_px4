@@ -3,5 +3,6 @@
 # PX4 FMUv6X specific board sensors init
 #------------------------------------------------------------------------------
 icm20602 -R 6 -s start
-bmm350 -I -b 1 start
-bmp388 -I -b 1 -a 0x77 start
+# PX4 bus 2 maps to HPM I2C1 (PE13 SCL / PE12 SDA).
+bmm350 -I -b 2 start
+bmp388 -I -b 2 -a 0x77 start

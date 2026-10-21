@@ -122,10 +122,8 @@ int hpm_i2cbus_pins_init(int port)
 }
 
 constexpr px4_i2c_bus_t px4_i2c_buses[I2C_BUS_MAX_BUS_ITEMS] = {
-	initI2CBusInternal(0),
-	initI2CBusInternal(1),
-	// initI2CBusInternal(2),
-	//initI2CBusInternal(3),
+	initI2CBusInternal(1), // HPM I2C0
+	initI2CBusInternal(2), // HPM I2C1
 };
 
 

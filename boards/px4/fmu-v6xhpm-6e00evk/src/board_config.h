@@ -98,6 +98,15 @@
 #define GPIO_SPI5_SCK  (GPIO_ALT | GPIO_AF5 | GPIO_DS_3V3_53 | GPIO_PORTB | GPIO_PIN4 | GPIO_LOOPBACK)
 #define GPIO_SPI5_MISO (GPIO_ALT | GPIO_AF5 | GPIO_DS_3V3_53 | GPIO_PORTB | GPIO_PIN6)
 #define GPIO_SPI5_MOSI (GPIO_ALT | GPIO_AF5 | GPIO_DS_3V3_53 | GPIO_PORTB | GPIO_PIN7)
+#define GPIO_SPI5_CS   (GPIO_OUTPUT | GPIO_PUSHPULL | GPIO_OUTPUT_SET | GPIO_PORTB | GPIO_PIN5 | GPIO_DS_3V3_53)
+
+/* SD card via SPI5 (the 6E00 chip does not support SDHC, so SD card is driven
+ * by SPI in software-controlled CS mode).
+ */
+#define SD_SPI_BUS          5
+#define SD_SPI_CS_GPIO      GPIO_SPI5_CS
+#define SD_SPI_CLOCK_MAX    (20000000UL)
+#define SD_SPI_CLOCK_INIT   (400000UL)
 
 #define GPIO_SPI7_SCK  (GPIO_ALT | GPIO_AF5 | GPIO_DS_3V3_53 | GPIO_PORTF | GPIO_PIN26 | GPIO_LOOPBACK)
 #define GPIO_SPI7_MISO (GPIO_ALT | GPIO_AF5 | GPIO_DS_3V3_53 | GPIO_PORTF | GPIO_PIN28)
@@ -137,7 +146,7 @@ __BEGIN_DECLS
  * Public Functions
  ****************************************************************************************************/
 
-extern int hpm_sdioinitialize(void);
+extern int hpm_mmcsd_spi_initialize(void);
 
 extern void hpm_spiinitialize(void);
 

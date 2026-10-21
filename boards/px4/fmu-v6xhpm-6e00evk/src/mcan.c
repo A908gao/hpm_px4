@@ -1,6 +1,6 @@
 /****************************************************************************
  *
- *   Copyright (C) 2016, 2018 PX4 Development Team. All rights reserved.
+ *   Copyright (C) 2016, 2018, 2024-2026 PX4 Development Team. All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
@@ -34,28 +34,43 @@
 /**
  * @file can.c
  *
- * Board-specific can functions.
+ * Board-level HPM6E80 MCAN pin-mux helper.  The actual AHB-SRAM message
+ * buffer placement, the s_can_info[] table, and the mcan_set_msg_buf_attr
+ * wiring all live inside the uavcan HPMicro driver
+ * (src/drivers/uavcan/uavcan_drivers/hpmicro/driver/mcan/src/uc_hpmicro_mcan.cpp)
+ * which is a self-contained MCAN backend.  This file only provides the
+ * per-instance pin routing that the HPM SDK does not own.
  */
 
-/************************************************************************************
- * Included Files
- ************************************************************************************/
 #include <px4_platform_common/px4_config.h>
 
 #include <sys/types.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <debug.h>
-#include "hpm_gpio_drv.h"
-#include "hpm_iomux.h"
+#include <errno.h>
+
+#include <hpm_gpio_drv.h>
+#include <hpm_iomux.h>
+#include <hpm_mcan_drv.h>
+
+#include "board.h"
+
+/************************************************************************************
+ * Public Functions
+ ************************************************************************************/
 
 int hpm_init_mcan_pins(int port)
 {
-	if (port == 4) {
-		HPM_IOC->PAD[IOC_PAD_PZ00].FUNC_CTL = IOC_PZ00_FUNC_CTL_MCAN4_TXD;
-		HPM_IOC->PAD[IOC_PAD_PZ01].FUNC_CTL = IOC_PZ01_FUNC_CTL_MCAN4_RXD;
-		/* HPM6E80 has no BIOC (backup IO controller); the STBY pad is left
-		 * unconfigured. Add it back if a future SOC adds BIOC support. */
-	}
+	(void)port;
+	HPM_IOC->PAD[IOC_PAD_PZ00].FUNC_CTL = IOC_PZ00_FUNC_CTL_MCAN4_TXD;
+	HPM_BIOC->PAD[IOC_PAD_PZ00].FUNC_CTL = BIOC_PZ00_FUNC_CTL_SOC_PZ_00;
+
+	HPM_IOC->PAD[IOC_PAD_PZ01].FUNC_CTL = IOC_PZ01_FUNC_CTL_MCAN4_RXD;
+	HPM_BIOC->PAD[IOC_PAD_PZ01].FUNC_CTL = BIOC_PZ01_FUNC_CTL_SOC_PZ_01;
+
+	HPM_IOC->PAD[IOC_PAD_PZ02].FUNC_CTL = IOC_PZ02_FUNC_CTL_MCAN4_STBY;
+	HPM_BIOC->PAD[IOC_PAD_PZ02].FUNC_CTL = BIOC_PZ02_FUNC_CTL_SOC_PZ_02;
+
 	return 0;
 }

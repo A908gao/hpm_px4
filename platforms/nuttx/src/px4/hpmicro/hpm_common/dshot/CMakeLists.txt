@@ -31,9 +31,15 @@
 #
 ############################################################################
 
-px4_add_library(arch_dshot
-	dshot.c
-)
+# PWMv1 and PWMv2 use different DMA engines and frame pipelines. Keep the
+# PWMv1 bidirectional implementation when building existing boards.
+if(HPM_CHIP_SELECT STREQUAL "HPM6E80" OR HPM_CHIP_SELECT STREQUAL "HPM5361")
+	set(dshot_source dshot_pwmv2.c)
+else()
+	set(dshot_source dshot.c)
+endif()
+
+px4_add_library(arch_dshot ${dshot_source})
 target_compile_options(arch_dshot PRIVATE ${MAX_CUSTOM_OPT_LEVEL})
 
 target_link_libraries (arch_dshot PRIVATE drivers_board)
