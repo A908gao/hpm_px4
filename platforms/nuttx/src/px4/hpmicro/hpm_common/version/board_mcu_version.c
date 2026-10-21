@@ -74,6 +74,13 @@ int board_mcu_version(char *rev, const char **revstr, const char **errata)
 			*errata = NULL;
 		}
 		return 2;
+	} else if (chip_id == 0x10206141){
+		*revstr = "HPM6E80IVM1";
+		*rev = '2';
+		if (errata) {
+			*errata = NULL;
+		}
+		return 2;
 	}
 
 	return -1;

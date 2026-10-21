@@ -39,7 +39,6 @@
 #include <px4_platform_common/constexpr_util.h>
 #include <px4_platform_common/px4_config.h>
 #include <px4_platform/io_timer_init.h>
-#include "hpm_pwm_drv.h"
 #include "hpm_clock_drv.h"
 
 static inline constexpr timer_io_channels_t initIOTimerGPIOInOut(Timer::TimerChannel timer, GPIO::GPIOPin pin);

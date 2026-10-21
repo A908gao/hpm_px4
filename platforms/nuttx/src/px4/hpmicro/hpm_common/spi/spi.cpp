@@ -56,6 +56,8 @@ static const px4_spi_bus_t *_spi_bus2;
 static const px4_spi_bus_t *_spi_bus3;
 static const px4_spi_bus_t *_spi_bus4;
 static const px4_spi_bus_t *_spi_bus5;
+static const px4_spi_bus_t *_spi_bus6;
+static const px4_spi_bus_t *_spi_bus7;
 
 
 static void spi_bus_configgpio_cs(const px4_spi_bus_t *bus)
@@ -87,6 +89,10 @@ __EXPORT void hpm_spiinitialize()
 		case 4: _spi_bus4 = &px4_spi_buses[i]; break;
 
 		case 5: _spi_bus5 = &px4_spi_buses[i]; break;
+
+		case 6: _spi_bus6 = &px4_spi_buses[i]; break;
+
+		case 7: _spi_bus7 = &px4_spi_buses[i]; break;
 		}
 	}
 
@@ -145,6 +151,24 @@ __EXPORT void hpm_spiinitialize()
 	}
 
 #endif // CONFIG_HPM_SPI5
+
+#ifdef CONFIG_HPM_SPI6
+	ASSERT(_spi_bus6);
+
+	if (board_has_bus(BOARD_SPI_BUS, 6)) {
+		spi_bus_configgpio_cs(_spi_bus6);
+	}
+
+#endif // CONFIG_HPM_SPI6
+
+#ifdef CONFIG_HPM_SPI7
+	ASSERT(_spi_bus7);
+
+	if (board_has_bus(BOARD_SPI_BUS, 7)) {
+		spi_bus_configgpio_cs(_spi_bus7);
+	}
+
+#endif // CONFIG_HPM_SPI7
 
 }
 
@@ -311,6 +335,54 @@ __EXPORT uint8_t hpm_spi5status(FAR struct spi_dev_s *dev, uint32_t devid)
 }
 #endif // CONFIG_HPM_SPI5
 
+/************************************************************************************
+ * Name: hpm_spi6select and hpm_spi6status
+ *
+ * Description:
+ *   Called by hpm spi driver on bus 6.
+ *
+ ************************************************************************************/
+#ifdef CONFIG_HPM_SPI6
+__EXPORT void write_spi6_cs(uint32_t pin, uint8_t state)
+{
+	;
+}
+
+__EXPORT void hpm_spi6select(FAR struct spi_dev_s *dev, uint32_t devid, bool selected)
+{
+	hpm_spixselect(_spi_bus6, dev, devid, selected);
+}
+
+__EXPORT uint8_t hpm_spi6status(FAR struct spi_dev_s *dev, uint32_t devid)
+{
+	return SPI_STATUS_PRESENT;
+}
+#endif // CONFIG_HPM_SPI6
+
+/************************************************************************************
+ * Name: hpm_spi7select and hpm_spi7status
+ *
+ * Description:
+ *   Called by hpm spi driver on bus 7.
+ *
+ ************************************************************************************/
+#ifdef CONFIG_HPM_SPI7
+__EXPORT void write_spi7_cs(uint32_t pin, uint8_t state)
+{
+	;
+}
+
+__EXPORT void hpm_spi7select(FAR struct spi_dev_s *dev, uint32_t devid, bool selected)
+{
+	hpm_spixselect(_spi_bus7, dev, devid, selected);
+}
+
+__EXPORT uint8_t hpm_spi7status(FAR struct spi_dev_s *dev, uint32_t devid)
+{
+	return SPI_STATUS_PRESENT;
+}
+#endif // CONFIG_HPM_SPI7
+
 
 void board_control_spi_sensors_power(bool enable_power, int bus_mask)
 {
@@ -455,6 +527,24 @@ __EXPORT void board_spi_reset(int ms, int bus_mask)
 		}
 
 #endif
+#if defined(CONFIG_HPM_SPI6)
+
+		if (px4_spi_buses[bus].bus == 6) {
+			px4_arch_configgpio(_PIN_OFF(GPIO_SPI6_SCK));
+			px4_arch_configgpio(_PIN_OFF(GPIO_SPI6_MISO));
+			px4_arch_configgpio(_PIN_OFF(GPIO_SPI6_MOSI));
+		}
+
+#endif
+#if defined(CONFIG_HPM_SPI7)
+
+		if (px4_spi_buses[bus].bus == 7) {
+			px4_arch_configgpio(_PIN_OFF(GPIO_SPI7_SCK));
+			px4_arch_configgpio(_PIN_OFF(GPIO_SPI7_MISO));
+			px4_arch_configgpio(_PIN_OFF(GPIO_SPI7_MOSI));
+		}
+
+#endif
 
 	}
 
@@ -552,6 +642,24 @@ __EXPORT void board_spi_reset(int ms, int bus_mask)
 			px4_arch_configgpio(GPIO_SPI5_SCK);
 			px4_arch_configgpio(GPIO_SPI5_MISO);
 			px4_arch_configgpio(GPIO_SPI5_MOSI);
+		}
+
+#endif
+#if defined(CONFIG_HPM_SPI6)
+
+		if (px4_spi_buses[bus].bus == 6) {
+			px4_arch_configgpio(GPIO_SPI6_SCK);
+			px4_arch_configgpio(GPIO_SPI6_MISO);
+			px4_arch_configgpio(GPIO_SPI6_MOSI);
+		}
+
+#endif
+#if defined(CONFIG_HPM_SPI7)
+
+		if (px4_spi_buses[bus].bus == 7) {
+			px4_arch_configgpio(GPIO_SPI7_SCK);
+			px4_arch_configgpio(GPIO_SPI7_MISO);
+			px4_arch_configgpio(GPIO_SPI7_MOSI);
 		}
 
 #endif

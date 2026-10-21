@@ -34,6 +34,7 @@
 
 
 #include "../../../hpm_common/include/px4_arch/io_timer_hw_description.h"
+#include "hpm_pwm_drv.h"
 
 static inline constexpr timer_io_channels_t initIOTimerGPIOInOut(Timer::TimerChannel timer, GPIO::GPIOPin pin)
 {

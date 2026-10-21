@@ -45,7 +45,11 @@
 #elif defined(UAVCAN_STM32H7_NUTTX)
 #  include <uavcan_stm32h7/uavcan_stm32h7.hpp>
 #elif defined(UAVCAN_HPMICRO_NUTTX)
-#  include <uavcan_hpmicro_can/uavcan_hpmicro_can.hpp>
+#  if defined(UAVCAN_CAN_IMPL_MCAN)
+#    include <uavcan_hpmicro_mcan/uavcan_hpmicro_mcan.hpp>
+#  else
+#    include <uavcan_hpmicro_can/uavcan_hpmicro_can.hpp>
+#  endif
 #else
 #  error "Unsupported driver"
 #endif
