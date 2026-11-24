@@ -76,8 +76,8 @@ enum : uint8_t {
 	MCAN_RXFIFO0_ELEM_COUNT       = 16,
 	MCAN_TX_FIFO_ELEM_COUNT       = 8,
 	MCAN_TX_EVT_FIFO_ELEM_COUNT   = 8,
-	MCAN_STD_FILTER_ELEM_COUNT    = 8,
-	MCAN_EXT_FILTER_ELEM_COUNT    = 8,
+	MCAN_STD_FILTER_ELEM_COUNT    = 16,
+	MCAN_EXT_FILTER_ELEM_COUNT    = 16,
 };
 /**
  * MCAN IR bits used by this driver. Aliased here so the .cpp does not need
@@ -199,7 +199,8 @@ class CanIface : public uavcan::ICanIface, uavcan::Noncopyable
 	 * one TX slot. The same constant is kept so callers can iterate.
 	 */
 	enum { NumTxMailboxes = MCAN_TX_FIFO_ELEM_COUNT };
-	enum { NumFilters     = MCAN_STD_FILTER_ELEM_COUNT + MCAN_EXT_FILTER_ELEM_COUNT };
+	/* An EFF-wildcard rule needs one element in each hardware filter bank. */
+	enum { NumFilters     = MCAN_EXT_FILTER_ELEM_COUNT };
 
 	RxQueue rx_queue_;
 	/*

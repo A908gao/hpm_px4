@@ -33,13 +33,14 @@ uavcan::MonotonicTime getMonotonic();
 void setUtc(uavcan::UtcTime time);
 
 /**
- * Returns UTC time if it has been set, otherwise returns zero time.
+ * Returns PTPC0 hardware UTC if it has been set, otherwise zero time.
+ * This is the same seconds/nanoseconds timebase captured by the MCAN TSU.
  * This function is thread safe.
  */
 uavcan::UtcTime getUtc();
 
 /**
- * Performs UTC phase and frequency adjustment.
+ * Performs PTPC0 UTC phase and ADDEND frequency adjustment.
  * The UTC time will be zero until first adjustment has been performed.
  * This function is thread safe.
  */

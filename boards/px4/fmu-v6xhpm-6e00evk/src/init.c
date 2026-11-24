@@ -291,4 +291,3 @@ void rc_input_invert(bool invert)
     // trgm_output_config(HPM_TRGM2, HPM_TRGM2_OUTPUT_SRC_TRGM2_P8, &config);
     // trgm_enable_io_output(HPM_TRGM2, 1 << 8);
 }
-

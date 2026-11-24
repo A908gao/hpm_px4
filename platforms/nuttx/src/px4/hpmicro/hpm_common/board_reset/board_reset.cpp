@@ -126,7 +126,7 @@ int board_reset(int status)
 	board_on_reset(status);
 #endif
 
-	// up_systemreset();
+	up_systemreset();
 	return 0;
 }
 

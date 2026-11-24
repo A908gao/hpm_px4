@@ -56,4 +56,3 @@ target_link_libraries(drivers_board
 		nuttx_drivers # sdio
 		px4_layer
 )
-

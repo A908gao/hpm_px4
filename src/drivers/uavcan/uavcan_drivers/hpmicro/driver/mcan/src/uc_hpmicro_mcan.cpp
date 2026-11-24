@@ -303,18 +303,21 @@ inline void handleRxInterrupt(int iface)
  */
 inline uavcan::uint64_t timestampToUSec(const mcan_timestamp_value_t &ts)
 {
+	/* UTC is unknown until setUtc()/adjustUtc(). Only the 64-bit PTPC
+	 * seconds/nanoseconds format belongs to this clock domain; narrower
+	 * timestamp counters cannot be interpreted as UTC microseconds. */
+	const uavcan::uint64_t now = clock::getUtcUSecFromCanInterrupt();
+	if (now == 0ULL) {
+		return 0ULL;
+	}
+
 	if (ts.is_64bit) {
 		const uavcan::uint64_t sec = ts.ts_64bit >> 32;
 		const uavcan::uint64_t ns  = ts.ts_64bit & 0xFFFFFFFFULL;
-		return (sec * 1000000ULL) + (ns / 1000ULL);
+		const uavcan::uint64_t usec = (sec * 1000000ULL) + (ns / 1000ULL);
+		return usec != 0ULL && ns < 1000000000ULL ? usec : now;
 	}
-	if (ts.is_32bit) {
-		return static_cast<uavcan::uint64_t>(ts.ts_32bit);
-	}
-	if (ts.is_16bit) {
-		return static_cast<uavcan::uint64_t>(ts.ts_16bit);
-	}
-	return 0ULL;
+	return now;
 }
 
 /*
@@ -587,6 +590,9 @@ uavcan::int16_t CanIface::configureFilters(const uavcan::CanFilterConfig *filter
 	if (num_configs > NumFilters) {
 		return -ErrFilterNumConfigs;
 	}
+	if (num_configs != 0 && filter_configs == UAVCAN_NULLPTR) {
+		return -ErrLogic;
+	}
 
 	uavcan::uint16_t std_count = 0;
 	uavcan::uint16_t ext_count = 0;
@@ -596,31 +602,33 @@ uavcan::int16_t CanIface::configureFilters(const uavcan::CanFilterConfig *filter
 
 		(void)memset(std_filters_, 0, sizeof(std_filters_));
 		(void)memset(ext_filters_, 0, sizeof(ext_filters_));
+		for (auto &filter : std_filters_) {
+			filter.can_id_type = MCAN_CAN_ID_TYPE_STANDARD;
+		}
+		for (auto &filter : ext_filters_) {
+			filter.can_id_type = MCAN_CAN_ID_TYPE_EXTENDED;
+		}
 
 		for (uavcan::uint16_t i = 0; i < num_configs; i++) {
 			const uavcan::CanFilterConfig *const cfg = filter_configs + i;
+			const bool match_both = (cfg->mask & uavcan::CanFrame::FlagEFF) == 0;
 			const bool is_ext = (cfg->id & uavcan::CanFrame::FlagEFF) != 0;
-			mcan_filter_elem_t *filter_tmp;
 
-			if (is_ext) {
-				if (ext_count >= MCAN_EXT_FILTER_ELEM_COUNT) {
-					return -ErrFilterNumConfigs;
-				}
-				filter_tmp = &ext_filters_[ext_count++];
-				filter_tmp->can_id_type  = MCAN_CAN_ID_TYPE_EXTENDED;
-				filter_tmp->filter_id    = cfg->id & uavcan::CanFrame::MaskExtID;
-				filter_tmp->filter_mask  = (~cfg->mask) & uavcan::CanFrame::MaskExtID;
-			} else {
-				if (std_count >= MCAN_STD_FILTER_ELEM_COUNT) {
-					return -ErrFilterNumConfigs;
-				}
-				filter_tmp = &std_filters_[std_count++];
-				filter_tmp->can_id_type  = MCAN_CAN_ID_TYPE_STANDARD;
-				filter_tmp->filter_id    = cfg->id & uavcan::CanFrame::MaskStdID;
-				filter_tmp->filter_mask  = (~cfg->mask) & uavcan::CanFrame::MaskStdID;
+			if (is_ext || match_both) {
+				mcan_filter_elem_t &filter = ext_filters_[ext_count++];
+				filter.filter_id = cfg->id & uavcan::CanFrame::MaskExtID;
+				filter.filter_mask = cfg->mask & uavcan::CanFrame::MaskExtID;
+				filter.filter_type = MCAN_FILTER_TYPE_CLASSIC_FILTER;
+				filter.filter_config = MCAN_FILTER_ELEM_CFG_STORE_IN_RX_FIFO0_IF_MATCH;
 			}
-			filter_tmp->filter_type   = MCAN_FILTER_TYPE_CLASSIC_FILTER;
-			filter_tmp->filter_config = MCAN_FILTER_ELEM_CFG_STORE_IN_RX_FIFO0_IF_MATCH;
+
+			if (!is_ext || match_both) {
+				mcan_filter_elem_t &filter = std_filters_[std_count++];
+				filter.filter_id = cfg->id & uavcan::CanFrame::MaskStdID;
+				filter.filter_mask = cfg->mask & uavcan::CanFrame::MaskStdID;
+				filter.filter_type = MCAN_FILTER_TYPE_CLASSIC_FILTER;
+				filter.filter_config = MCAN_FILTER_ELEM_CFG_STORE_IN_RX_FIFO0_IF_MATCH;
+			}
 		}
 
 		can_->CCCR |= MCAN_CCCR_INIT_MASK;
@@ -635,7 +643,10 @@ uavcan::int16_t CanIface::configureFilters(const uavcan::CanFilterConfig *filter
 
 		hpm_stat_t status = status_success;
 
-		for (uavcan::uint16_t i = 0; i < ext_count; i++) {
+		/* Rewrite unused elements as disabled so shrinking a filter set
+		 * cannot leave old acceptance rules active in message RAM.
+		 */
+		for (uavcan::uint16_t i = 0; i < MCAN_EXT_FILTER_ELEM_COUNT; i++) {
 			status = mcan_set_filter_element(can_, &ext_filters_[i], i);
 			if (status != status_success) {
 				UAVCAN_HPMICRO_LOG("mcan:%d configureFilters ext[%u] failed: %d",
@@ -645,7 +656,7 @@ uavcan::int16_t CanIface::configureFilters(const uavcan::CanFilterConfig *filter
 		}
 
 		if (status == status_success) {
-			for (uavcan::uint16_t i = 0; i < std_count; i++) {
+			for (uavcan::uint16_t i = 0; i < MCAN_STD_FILTER_ELEM_COUNT; i++) {
 				status = mcan_set_filter_element(can_, &std_filters_[i], i);
 				if (status != status_success) {
 					UAVCAN_HPMICRO_LOG("mcan:%d configureFilters std[%u] failed: %d",
@@ -655,8 +666,24 @@ uavcan::int16_t CanIface::configureFilters(const uavcan::CanFilterConfig *filter
 			}
 		}
 
+		if (status == status_success) {
+			/* Like the other libuavcan backends, zero rules means accept all.
+			 * With explicit rules, only matching frames may enter FIFO0.
+			 */
+			mcan_global_filter_config_t global = {};
+			global.accept_non_matching_std_frame_option = num_configs == 0
+				? MCAN_ACCEPT_NON_MATCHING_FRAME_OPTION_IN_RXFIFO0
+				: MCAN_ACCEPT_NON_MATCHING_FRAME_OPTION_REJECT;
+			global.accept_non_matching_ext_frame_option = global.accept_non_matching_std_frame_option;
+			status = mcan_set_global_filter_config(can_, &global);
+		}
+
 		can_->CCCR &= ~MCAN_CCCR_INIT_MASK;
+		retry_cnt = 10000UL;
 		while ((can_->CCCR & MCAN_CCCR_INIT_MASK) != 0U) {
+			if (retry_cnt-- == 0UL) {
+				return -ErrCCCrINITNotCleared;
+			}
 		}
 
 		if (status != status_success) {
@@ -804,49 +831,9 @@ int CanIface::init(const uavcan::uint32_t bitrate, const OperatingMode mode)
 		return -ErrLogic;
 	}
 
-	/*
-	 * Bring up PTPC0 — the M_CAN TSU samples it as the external timebase.
-	 * PTPC0 exposes a (sec, ns) timestamp counter running on the AHB clock;
-	 * the TSU's 64-bit timestamp view is just the same (sec<<32 | ns) layout,
-	 * which is what timestampToUSec() decodes.  Without this initialization
-	 * the TSU reads 0 forever and every loopback frame trips
-	 * GlobalTimeSyncMaster::setTxTimestamp() with "zero TX ts".
-	 *
-	 * PTPC is a shared resource (only one instance per board, here index 0)
-	 * so we init it once via a static guard.
-	 */
-	{
-		static bool ptpc_inited = false;
-		if (!ptpc_inited) {
-			ptpc_config_t ptpc_cfg;
-			ptpc_get_default_config(HPM_PTPC, &ptpc_cfg);
-			ptpc_cfg.src_frequency   = clock_get_frequency(clock_ptpc);
-			ptpc_cfg.capture_keep    = false;
-			ptpc_cfg.coarse_increment = false;
-			if (ptpc_cfg.src_frequency == 0U) {
-				UAVCAN_HPMICRO_LOG("mcan:%d PTPC clock not running", self_index_);
-				return -ErrLogic;
-			}
-			status = ptpc_init(HPM_PTPC, PTPC_PTPC_0, &ptpc_cfg);
-			if (status != status_success) {
-				UAVCAN_HPMICRO_LOG("mcan:%d ptpc_init failed: %d", self_index_, (int)status);
-				return -ErrLogic;
-			}
-			/*
-			 * Start the PTPC0 timer at sec=1, ns=0 so that the very first
-			 * 64-bit sample the TSU produces is non-zero.  Starting from
-			 * (sec=0, ns=0) means timestampToUSec() yields 0 us until the
-			 * ns field has accumulated at least 1000, which is ~5..50 us
-			 * of AHB ticks depending on frequency — well within the
-			 * window between PTPC init and the first TimeSync TX.
-			 * GlobalTimeSyncMaster treats 0 us as "no timestamp" and
-			 * registers an InternalFailure, so seed a non-zero epoch.
-			 */
-			ptpc_init_timer_with_initial(HPM_PTPC, PTPC_PTPC_0, 1U, 0U,
-						     ptpc_counting_increment);
-			ptpc_inited = true;
-		}
-	}
+	/* The system clock owns PTPC0 initialization and UTC adjustment. Never
+	 * reset its epoch here when adding or restarting a CAN interface. */
+	(void)SystemClock::instance();
 
 	/*
 	 * Route PTPC0 to *this* MCAN instance's TSU.  Routing is per-instance
@@ -870,8 +857,39 @@ int CanIface::init(const uavcan::uint32_t bitrate, const OperatingMode mode)
 
 	/* Build a default M_CAN config and override the parts we care about. */
 	mcan_get_default_config(can_, &can_config_);
-	can_config_.mode = mcan_mode_normal;
+	can_config_.mode = mode == SilentMode ? mcan_mode_listen_only : mcan_mode_normal;
 	can_config_.baudrate = bitrate;
+
+	/* Use exactly the filter banks and TX slots managed by this driver.
+	 * Queue mode arbitrates pending frames by CAN ID instead of insertion
+	 * order, so a low-priority frame cannot block later control traffic.
+	 */
+	can_config_.ram_config.std_filter_elem_count = MCAN_STD_FILTER_ELEM_COUNT;
+	can_config_.ram_config.ext_filter_elem_count = MCAN_EXT_FILTER_ELEM_COUNT;
+	can_config_.ram_config.txbuf_dedicated_txbuf_elem_count = 0;
+	can_config_.ram_config.txbuf_fifo_or_queue_elem_count = MCAN_TX_FIFO_ELEM_COUNT;
+	can_config_.ram_config.txfifo_or_txqueue_mode = MCAN_TXBUF_OPERATION_MODE_QUEUE;
+	can_config_.ram_config.tx_evt_fifo_elem_count = MCAN_TX_EVT_FIFO_ELEM_COUNT;
+	can_config_.ram_config.rxfifos[0].elem_count = MCAN_RXFIFO0_ELEM_COUNT;
+	can_config_.ram_config.rxfifos[1].enable = false;
+	can_config_.ram_config.enable_rxbuf = false;
+
+	/* Initialize every reserved filter element, including unused slots in
+	 * NOLOAD AHB SRAM. Accept all until the stack installs explicit rules,
+	 * which also allows listen-only bitrate detection to observe traffic.
+	 */
+	(void)memset(std_filters_, 0, sizeof(std_filters_));
+	(void)memset(ext_filters_, 0, sizeof(ext_filters_));
+	for (auto &filter : std_filters_) {
+		filter.can_id_type = MCAN_CAN_ID_TYPE_STANDARD;
+	}
+	for (auto &filter : ext_filters_) {
+		filter.can_id_type = MCAN_CAN_ID_TYPE_EXTENDED;
+	}
+	can_config_.all_filters_config.std_id_filter_list.filter_elem_list = std_filters_;
+	can_config_.all_filters_config.std_id_filter_list.mcan_filter_elem_count = MCAN_STD_FILTER_ELEM_COUNT;
+	can_config_.all_filters_config.ext_id_filter_list.filter_elem_list = ext_filters_;
+	can_config_.all_filters_config.ext_id_filter_list.mcan_filter_elem_count = MCAN_EXT_FILTER_ELEM_COUNT;
 
 	/*
 	 * NOTE: MCAN_EVENT_TRANSMIT (= IR.TC) is intentionally NOT enabled.
@@ -935,21 +953,11 @@ void CanIface::handleTxInterrupt(uavcan::uint8_t message_marker, uavcan::uint64_
 
 	if (txi != UAVCAN_NULLPTR) {
 		if (txi->loopback) {
-			/*
-			 * The hardware TSU timestamp (tx_ts_usec) comes from PTPC0
-			 * via the M_CAN timestamping unit.  On HPM6E80 PTPC0 is not
-			 * initialized by this driver, so the TSU may return 0 — and
-			 * a 0 UTC timestamp on the loopback frame trips
-			 * GlobalTimeSyncMaster::setTxTimestamp() and registers an
-			 * InternalFailure.  Fall back to the PX4 monotonic clock
-			 * (already in microseconds) so the loopback timestamp is
-			 * always non-zero and monotonic.  The RX path keeps using
-			 * the hardware timestamp when it is valid.
-			 */
+			/* Missing captures fall back to current PTPC0 UTC, never to
+			 * the independent GPTMR monotonic/deadline clock. */
 			uavcan::uint64_t loopback_ts = tx_ts_usec;
 			if (loopback_ts == 0ULL) {
-				loopback_ts = static_cast<uavcan::uint64_t>(
-					clock::getMonotonic().toUSec());
+				loopback_ts = clock::getUtcUSecFromCanInterrupt();
 			}
 			rx_queue_.push(txi->frame, loopback_ts, uavcan::CanIOFlagLoopback);
 		}
@@ -1104,7 +1112,7 @@ void CanIface::handleRxInterrupt(uavcan::uint8_t iface_index)
 			break;
 		}
 
-		uavcan::uint64_t utc_usec = 0ULL;
+		uavcan::uint64_t utc_usec = clock::getUtcUSecFromCanInterrupt();
 		status = mcan_get_timestamp_from_received_message(ptr, &rx_msg, &timestamp);
 		if (status == status_success) {
 			utc_usec = timestampToUSec(timestamp);

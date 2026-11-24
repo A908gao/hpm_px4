@@ -83,6 +83,9 @@ __attribute__((weak)) const bdshot_sample_timer_t bdshot_sample_timers[MAX_IO_TI
 
 #if HPM_PWM_USE_V2
 #  include "hpm_pwmv2_drv.h"
+#  ifdef BOARD_ONESHOT_TRIGGER_GPTMR
+#    include "hpm_gptmr_drv.h"
+#  endif
 #else
 #  include "hpm_pwm_drv.h"
 #endif
@@ -124,6 +127,18 @@ io_timer_channel_allocation_t channel_allocations[IOTimerChanModeSize] = { UINT1
 typedef uint8_t io_timer_allocation_t; /* big enough to hold MAX_IO_TIMERS */
 
 io_timer_channel_allocation_t timer_allocations[MAX_IO_TIMERS] = { };
+/* Track output enables separately from channel ownership. Two PWMv2 outputs
+ * share a counter, so disabling one must not stop its enabled neighbour. */
+static io_timer_channel_allocation_t enabled_channels;
+
+#if HPM_PWM_USE_V2
+static uint16_t oneshot_staged_value[MAX_TIMER_IO_CHANNELS];
+static hrt_abstime oneshot_next_trigger[MAX_IO_TIMERS];
+#endif
+
+#if HPM_PWM_USE_V2 && defined(BOARD_ONESHOT_TRIGGER_GPTMR)
+static bool oneshot_gptmr_ready;
+#endif
 
 #if !defined(BOARD_HAS_NO_CAPTURE)
 
@@ -404,14 +419,17 @@ __EXPORT int io_timer_allocate_channel(unsigned channel, io_timer_channel_mode_t
 
 int io_timer_unallocate_channel(unsigned channel)
 {
+	irqstate_t flags = px4_enter_critical_section();
 	int mode = io_timer_get_channel_mode(channel);
 
 	if (mode > IOTimerChanMode_NotUsed) {
 		io_timer_channel_allocation_t bit = 1 << channel;
+		enabled_channels &= ~bit;
 		channel_allocations[mode] &= ~bit;
 		channel_allocations[IOTimerChanMode_NotUsed] |= bit;
 	}
 
+	px4_leave_critical_section(flags);
 	return mode;
 }
 
@@ -429,6 +447,78 @@ static int allocate_channel(unsigned channel, io_timer_channel_mode_t mode)
 
 	return rv;
 }
+
+#if HPM_PWM_USE_V2
+/* Output channels 0..7 use fixed pairs of CMPs. Keep all PWMv2 paths in
+ * hardware-channel space, even when logical outputs are reordered or span
+ * multiple PWM instances. Channel shadows occupy 1..16; reload uses 22. */
+static inline uint8_t io_timer_cmp_index(unsigned channel)
+{
+	return timer_io_channels[channel].timer_channel * 2u;
+}
+
+/* PWMv2 硬件把 CMP[0..3] 固定连到 counter0、[4..7] 到 counter1、[8..11] 到 counter2、
+ * [12..15] 到 counter3（CMP index < 16 时 CMP_CFG.CMP_CNT 字段被忽略，见 SDK 寄存器注释）。
+ * 每个通道占 CMP[2*ch] 与 CMP[2*ch+1]，因此通道 ch 由 counter (ch/2) 驱动。
+ * 本函数把通道位掩码转换成受影响的 counter 位掩码（bit N 对应 pwm_counter_N）。 */
+static inline uint8_t io_timer_counter_mask(uint32_t channels_mask)
+{
+	uint8_t counter_mask = 0;
+
+	for (unsigned ch = 0; channels_mask != 0 && ch < MAX_TIMER_IO_CHANNELS; ch++) {
+		if (channels_mask & (1u << ch)) {
+			counter_mask |= 1u << (timer_io_channels[ch].timer_channel / 2u);
+			channels_mask &= ~(1u << ch);
+		}
+	}
+
+	return counter_mask;
+}
+
+#ifdef BOARD_ONESHOT_TRIGGER_GPTMR
+static void io_timer_setup_oneshot_trigger(unsigned timer)
+{
+	if (io_timers[timer].base != BOARD_ONESHOT_TRIGGER_PWM_BASE) {
+		return;
+	}
+
+	TRGM_Type *trgm = (TRGM_Type *)io_timers[timer].trgm_base;
+	trgm_output_t route = { .type = trgm_output_same_as_input, .input = HPM_TRGM0_INPUT_SRC_VSS };
+	trgm_output_config(trgm, io_timers[timer].trgm_output, &route);
+	oneshot_gptmr_ready = false;
+
+	clock_add_to_group(BOARD_ONESHOT_TRIGGER_CLOCK, 0);
+	const uint32_t ticks = clock_get_frequency(BOARD_ONESHOT_TRIGGER_CLOCK) / 1000000u;
+
+	if (ticks == 0) {
+		return;
+	}
+
+	GPTMR_Type *gptmr = BOARD_ONESHOT_TRIGGER_GPTMR;
+	const unsigned channel = BOARD_ONESHOT_TRIGGER_CHANNEL;
+	gptmr_channel_config_t cfg;
+	gptmr_channel_get_default_config(gptmr, &cfg);
+	cfg.enable_opmode = true;
+	cfg.cmp_initial_polarity_high = false;
+	cfg.cmp[0] = 2;
+	cfg.cmp[1] = cfg.cmp[0] + ticks;
+	cfg.reload = cfg.cmp[1] + 4;
+	gptmr_stop_counter(gptmr, channel);
+
+	if (gptmr_channel_config(gptmr, channel, &cfg, false) != status_success) {
+		return;
+	}
+
+	gptmr_channel_reset_count(gptmr, channel);
+	/* A fixed source feeds one rising edge into the PWM reload logic. */
+	route.input = BOARD_ONESHOT_TRIGGER_SOURCE;
+	route.type = trgm_output_pulse_at_input_rising_edge;
+	fenceiorw();
+	trgm_output_config(trgm, io_timers[timer].trgm_output, &route);
+	oneshot_gptmr_ready = true;
+}
+#endif
+#endif
 
 static int timer_set_rate(unsigned timer, unsigned rate)
 {
@@ -448,21 +538,22 @@ static int timer_set_rate(unsigned timer, unsigned rate)
 	 * Note: SDK's PWMV2_SHADOW_INDEX() uses token-pasting so we use the underlying
 	 * PWMV2_SHADOW_VAL_<N> leaf macro directly here. */
 	pwmv2_set_shadow_val(pwm_x, PWMV2_SHADOW_VAL_22, reload, 0, false);
-	pwmv2_counter_select_data_offset_from_shadow_value(pwm_x, pwm_counter_0,
-			PWMV2_SHADOW_VAL_22);
-	pwmv2_counter_burst_disable(pwm_x, pwm_counter_0);
-	/* On HPM PWMv2, CMP[0..3] is hardwired to counter 0 and CMP[4..7] is hardwired to
-	 * counter 1 (for indices < 16). 4 channels on the same timer therefore need both
-	 * counters to be set up — otherwise channels whose CMP index lands in the [4..7]
-	 * window never see a reload event and their CMP shadow never updates. */
-	pwmv2_counter_select_data_offset_from_shadow_value(pwm_x, pwm_counter_1,
-			PWMV2_SHADOW_VAL_22);
-	pwmv2_counter_burst_disable(pwm_x, pwm_counter_1);
-	/* 用 on_shlk：本函数末尾的 pwmv2_shadow_register_lock 会立即把 reload 值搬进 CNT_RELOAD_WORK。
-	 * CNT_RELOAD_WORK 复位值是 0，若用 on_reload 则需要一次 reload 事件才能更新，而 counter
-	 * 关闭时不会产生 reload 事件，导致第一次 enable 后 reload=0、counter 卡死。 */
-	pwmv2_set_reload_update_time(pwm_x, pwm_counter_0, pwm_reload_update_on_shlk);
-	pwmv2_set_reload_update_time(pwm_x, pwm_counter_1, pwm_reload_update_on_shlk);
+	/* Reload config is per-counter; cover every counter that drives this timer's
+	 * channels. counter = channel/2 (CMP[0..3]->cnt0, [4..7]->cnt1, ...). */
+	uint8_t counter_mask = io_timer_counter_mask(get_timer_channels(timer));
+
+	for (pwm_counter_t counter = pwm_counter_0; counter <= pwm_counter_3; counter++) {
+		if (!(counter_mask & (1u << counter))) {
+			continue;
+		}
+
+		pwmv2_counter_select_data_offset_from_shadow_value(pwm_x, counter, PWMV2_SHADOW_VAL_22);
+		pwmv2_counter_burst_disable(pwm_x, counter);
+		/* 用 on_shlk：本函数末尾的 pwmv2_shadow_register_lock 会立即把 reload 值搬进 CNT_RELOAD_WORK。
+		 * CNT_RELOAD_WORK 复位值是 0，若用 on_reload 则需要一次 reload 事件才能更新，而 counter
+		 * 关闭时不会产生 reload 事件，导致第一次 enable 后 reload=0、counter 卡死。 */
+		pwmv2_set_reload_update_time(pwm_x, counter, pwm_reload_update_on_shlk);
+	}
 
 	/* Note: do NOT touch CMP[0]/SHADOW_VAL[1] here. PWMv2 reloads the counter naturally
 	 * at CNT_RELOAD_WORK; we don't need an extra "period-end" compare. Worse, configuring
@@ -489,26 +580,43 @@ static inline void io_timer_set_oneshot_mode(unsigned timer, int changed_channel
 {
 #if HPM_PWM_USE_V2
 	PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
+	uint8_t counter_mask = io_timer_counter_mask((uint32_t)changed_channels);
+	pwmv2_disable_multi_counter_sync(pwm_x, counter_mask);
+	pwmv2_reset_multi_counter_sync(pwm_x, counter_mask);
 
 	pwmv2_enable_shadow_lock_feature(pwm_x);
 	pwmv2_shadow_register_unlock(pwm_x);
 
 	/* Use the reserved reload shadow index — same reasoning as in timer_set_rate(). */
-	/* OneShot reload should NOT be 0xFFFFFF: counter reads bits 31:8 of SHADOW_VAL as
-	 * 24-bit reload, so 0xFFFFFF gives period = 0xFFFFFF/clock ≈ 84ms at 200MHz.
-	 * With trigger at ~800Hz that means counter cycles naturally only every
-	 * 84ms regardless of TRGM pulses → pulses at 12Hz instead of trigger rate.
-	 * Pick a reload that gives ~1ms counter period so each trigger cycle yields
-	 * one pulse. */
-	const uint32_t oneshot_reload = clock_get_frequency(io_timers[timer].clock_name) / 1000U - 1U;
+	/* OneShot keeps the counter running continuously and reloads it only from
+	 * TRIG_IN0. Make the natural reload period as long as possible so it cannot
+	 * fire inside a control cycle: a short (1 ms) reload produced a second,
+	 * unsynchronised pulse per cycle on top of the trigger pulse (observed as
+	 * paired pulses on the LA). */
+	const uint32_t oneshot_reload = 0xFFFFFFu;
 	pwmv2_set_shadow_val(pwm_x, PWMV2_SHADOW_VAL_22, oneshot_reload, 0, false);
-	pwmv2_counter_select_data_offset_from_shadow_value(pwm_x, pwm_counter_0,
-			PWMV2_SHADOW_VAL_22);
-	pwmv2_set_reload_update_time(pwm_x, pwm_counter_0, pwm_reload_update_on_shlk);
-	pwmv2_counter_burst_disable(pwm_x, pwm_counter_0);
+	/* OneShot trigger reload is per-counter: every channel switched to OneShot
+	 * needs its counter (channel/2) armed on TRIG_IN0, otherwise channels on
+	 * counter1/2/3 never reload from the trigger and free-run on natural reload. */
+	for (pwm_counter_t counter = pwm_counter_0; counter <= pwm_counter_3; counter++) {
+		if (!(counter_mask & (1u << counter))) {
+			continue;
+		}
 
-	pwmv2_counter_enable_reload_by_trig(pwm_x, pwm_counter_0);
-	pwmv2_set_counter_reload_trigmux_index(pwm_x, pwm_counter_0, 0);
+		pwmv2_counter_select_data_offset_from_shadow_value(pwm_x, counter, PWMV2_SHADOW_VAL_22);
+		pwmv2_set_reload_update_time(pwm_x, counter, pwm_reload_update_on_shlk);
+		/* Continuous output: the counter runs between triggers and only reloads
+		 * on TRIG_IN0. Each reload fires CMP0(=0) to set the pin high and
+		 * CMP1(=ccr) to clear it, giving exactly one pulse per trigger. Burst
+		 * mode (CNT_BURST=0) is deliberately NOT used here: with a one-shot
+		 * burst the output state machine stops after the first period and
+		 * depends on CNT_SW_START being re-armed each cycle, which is fragile
+		 * at the reload-point timing. */
+		pwmv2_counter_burst_disable(pwm_x, counter);
+		pwmv2_counter_start_trigger_disable(pwm_x, counter);
+		pwmv2_counter_enable_reload_by_trig(pwm_x, counter);
+		pwmv2_set_counter_reload_trigmux_index(pwm_x, counter, 0);
+	}
 #else
 	pwm_set_reload((PWM_Type *)io_timers[timer].base, 0, 0xFFFFFF);
 #endif
@@ -517,10 +625,10 @@ static inline void io_timer_set_oneshot_mode(unsigned timer, int changed_channel
 		if (changed_channels & (1 << channel)) {
 #if HPM_PWM_USE_V2
 			pwmv2_cmp_config_t cmp_config = { 0 };
-			uint8_t cmp_idx0 = channel * 2;
-			uint8_t cmp_idx1 = channel * 2 + 1;
+			uint8_t cmp_idx0 = io_timer_cmp_index(channel);
+			uint8_t cmp_idx1 = cmp_idx0 + 1u;
 
-			cmp_config.cmp              = 0xFFFFFF;
+			cmp_config.cmp              = 0;
 			cmp_config.cmp_source       = cmp_value_from_shadow_val;
 			cmp_config.cmp_source_index = cmp_idx0 + 1;
 			cmp_config.update_trigger   = pwm_shadow_register_update_on_shlk;
@@ -528,6 +636,7 @@ static inline void io_timer_set_oneshot_mode(unsigned timer, int changed_channel
 
 			cmp_config.cmp_source_index = cmp_idx1 + 1;
 			pwmv2_config_cmp(pwm_x, cmp_idx1, &cmp_config);
+			oneshot_staged_value[channel] = 0;
 #else
 
 			pwm_cmp_config_t cmp_config = { 0 };
@@ -543,6 +652,17 @@ static inline void io_timer_set_oneshot_mode(unsigned timer, int changed_channel
 	}
 #if HPM_PWM_USE_V2
 	pwmv2_issue_shadow_register_lock_event(pwm_x);
+#ifdef BOARD_ONESHOT_TRIGGER_GPTMR
+	io_timer_setup_oneshot_trigger(timer);
+#endif
+
+	/* A live PWM-to-OneShot switch must resume the armed counters. */
+	uint8_t active = counter_mask & io_timer_counter_mask(enabled_channels & get_timer_channels(timer));
+
+	if (active != 0u) {
+		pwm_x->CNT_GLBCFG |= PWMV2_CNT_GLBCFG_TIMER_ENABLE_SET(active)
+				    | PWMV2_CNT_GLBCFG_CNT_SW_START_SET(active);
+	}
 #else
 	pwm_issue_shadow_register_lock_event((PWM_Type *)io_timers[timer].base);
 #endif
@@ -553,8 +673,18 @@ static inline void io_timer_set_PWM_mode(unsigned timer, int changed_channels)
 #if HPM_PWM_USE_V2
 	PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
 	/* PWM 模式走自然 reload；若之前进入过 oneshot 模式，需关闭 trigger reload，否则
-	 * counter 不会在 reload 值处自动重载，PWM 输出会停在某次 set_ccr 之后的状态 */
-	pwmv2_counter_disable_reload_by_trig(pwm_x, pwm_counter_0);
+	 * counter 不会在 reload 值处自动重载，PWM 输出会停在某次 set_ccr 之后的状态。
+	 * 与 set_oneshot_mode 对称：只对本次切回 PWM 的通道所在的 counter 关闭。 */
+	uint8_t counter_mask = io_timer_counter_mask((uint32_t)changed_channels);
+	pwmv2_disable_multi_counter_sync(pwm_x, counter_mask);
+
+	for (pwm_counter_t counter = pwm_counter_0; counter <= pwm_counter_3; counter++) {
+		if (counter_mask & (1u << counter)) {
+			pwmv2_counter_disable_reload_by_trig(pwm_x, counter);
+			pwmv2_counter_start_trigger_disable(pwm_x, counter);
+			pwmv2_counter_burst_disable(pwm_x, counter);
+		}
+	}
 #else
 	(void)timer;
 #endif
@@ -562,17 +692,22 @@ static inline void io_timer_set_PWM_mode(unsigned timer, int changed_channels)
 		if (changed_channels & (1 << channel)) {
 #if HPM_PWM_USE_V2
 			pwmv2_cmp_config_t cmp_config = { 0 };
-			uint8_t cmp_idx0 = channel * 2;
-			uint8_t cmp_idx1 = channel * 2 + 1;
+			uint8_t cmp_idx0 = io_timer_cmp_index(channel);
+			uint8_t cmp_idx1 = cmp_idx0 + 1u;
 
 			cmp_config.mode             = 0;   /* output compare（PWMv2 中该字段实际被忽略） */
 			cmp_config.cmp              = 0xFFFFFF;
 			cmp_config.cmp_source       = cmp_value_from_shadow_val;
-			cmp_config.cmp_source_index = cmp_idx0;   /* 比较值取自影子寄存器 */
+			/* shadow index = CMP index + 1. Must match io_timer_channel_init(),
+			 * io_timer_set_oneshot_mode() and io_timer_set_ccr(): all of them write
+			 * SHADOW_VAL[hw_channel*2+1]/[hw_channel*2+2]. Using the CMP index directly
+			 * here pointed CMP[2N]/[2N+1] at the wrong shadows and corrupted the
+			 * duty cycle when switching back from OneShot to PWM mode. */
+			cmp_config.cmp_source_index = cmp_idx0 + 1;
 			cmp_config.update_trigger   = pwm_shadow_register_update_on_reload; /* 对应 PWMv1 的 on_hw_event */
 			pwmv2_config_cmp(pwm_x, cmp_idx0, &cmp_config);
 
-			cmp_config.cmp_source_index = cmp_idx1;
+			cmp_config.cmp_source_index = cmp_idx1 + 1;
 			pwmv2_config_cmp(pwm_x, cmp_idx1, &cmp_config);
 #else
 			pwm_cmp_config_t cmp_config = { 0 };
@@ -588,71 +723,88 @@ static inline void io_timer_set_PWM_mode(unsigned timer, int changed_channels)
 
 		}
 	}
+#if HPM_PWM_USE_V2
+	/* Return enabled outputs to continuous PWM after leaving single-burst mode. */
+	uint8_t active = counter_mask & io_timer_counter_mask(enabled_channels & get_timer_channels(timer));
+	if (active != 0u) {
+		pwmv2_reset_multi_counter_sync(pwm_x, active);
+		pwm_x->CNT_GLBCFG |= PWMV2_CNT_GLBCFG_TIMER_ENABLE_SET(active)
+				    | PWMV2_CNT_GLBCFG_CNT_SW_START_SET(active);
+	}
+#endif
 }
 
 void io_timer_trigger(unsigned channels_mask)	/* Trigger all timer's channels in Oneshot mode */
 {
-	int oneshots = io_timer_get_mode_channels(IOTimerChanMode_OneShot) & channels_mask;
+	irqstate_t flags = px4_enter_critical_section();
+	uint32_t oneshots = io_timer_get_mode_channels(IOTimerChanMode_OneShot)
+			    & channels_mask & enabled_channels;
 
-	if (oneshots == 0) {
-		/* PWM mode — nothing to do */
-		return;
-	}
-	{
-		struct {
-			uint32_t base;
-			uint32_t trgm_base;
+	for (unsigned timer = 0; timer < MAX_IO_TIMERS; timer++) {
+		uint32_t channels = get_timer_channels(timer) & oneshots;
+		if (channels == 0u) {
+			continue;
+		}
+
 #if HPM_PWM_USE_V2
-			uint8_t  trgm_output;
-#endif
-		} action_cache[MAX_IO_TIMERS] = {0};
+		if (hrt_absolute_time() < oneshot_next_trigger[timer]) {
+			/* Keep the new widths staged for the next eligible update. */
+			continue;
+		}
 
-		int actions = 0;
+		/* TRIG_IN0 reloads every OneShot counter on this timer, including
+		 * those with enabled outputs outside the caller's channel mask. */
+		const uint32_t enabled_oneshots = get_timer_channels(timer) & enabled_channels
+						 & io_timer_get_mode_channels(IOTimerChanMode_OneShot);
+		uint16_t max_value = 0;
 
-		for (int timer = 0; timer < MAX_IO_TIMERS && io_timers[timer].base != 0; timer++) {
-			if (action_cache[actions].base == 0) {
-				action_cache[actions].base = io_timers[timer].base;
-				action_cache[actions].trgm_base = io_timers[timer].trgm_base;
-#if HPM_PWM_USE_V2
-				action_cache[actions].trgm_output = io_timers[timer].trgm_output;
-#endif
-
-			} else if (action_cache[actions].base != io_timers[timer].base) {
-				actions++;
-				action_cache[actions].base = io_timers[timer].base;
-				action_cache[actions].trgm_base = io_timers[timer].trgm_base;
-#if HPM_PWM_USE_V2
-				action_cache[actions].trgm_output = io_timers[timer].trgm_output;
-#endif
+		for (uint32_t pending = enabled_oneshots; pending != 0u; pending &= pending - 1u) {
+			unsigned channel = __builtin_ctz(pending);
+			if (oneshot_staged_value[channel] > max_value) {
+				max_value = oneshot_staged_value[channel];
 			}
 		}
 
-		/* Now do them all with the shortest delay in between */
+		/* Round up the pulse width; the CCR conversion rounds down. */
+		const uint32_t pulse_us = ((uint64_t)max_value * 1000000u + BOARD_ONESHOT_FREQ - 1u)
+					  / BOARD_ONESHOT_FREQ;
+		PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
+		TRGM_Type *trgm_x = (TRGM_Type *)io_timers[timer].trgm_base;
 
-		irqstate_t flags = px4_enter_critical_section();
+		/* set_ccr() staged the pulse widths into the shadow registers but left
+		 * them unlocked for OneShot. A single lock event here commits the whole
+		 * frame atomically. The TRGM pulse below is routed to TRIG_IN0, which
+		 * reloads each active counter to 0 at the next reload point; CMP0(=0)
+		 * then sets the pin high and CMP1(=ccr) clears it. The counter keeps
+		 * running continuously afterwards, so no CNT_SW_START / reset / dynamic
+		 * reload rewrite is needed — those belonged to the burst-start attempt
+		 * that could leave the output stuck low. */
+		pwmv2_issue_shadow_register_lock_event(pwm_x);
+		fenceiorw();
+#ifdef BOARD_ONESHOT_TRIGGER_GPTMR
+		if (oneshot_gptmr_ready && io_timers[timer].base == BOARD_ONESHOT_TRIGGER_PWM_BASE) {
+			gptmr_stop_counter(BOARD_ONESHOT_TRIGGER_GPTMR, BOARD_ONESHOT_TRIGGER_CHANNEL);
+			gptmr_channel_reset_count(BOARD_ONESHOT_TRIGGER_GPTMR, BOARD_ONESHOT_TRIGGER_CHANNEL);
+			gptmr_start_counter(BOARD_ONESHOT_TRIGGER_GPTMR, BOARD_ONESHOT_TRIGGER_CHANNEL);
 
-		for (actions = 0; actions < MAX_IO_TIMERS && action_cache[actions].base != 0; actions++) {
-#if HPM_PWM_USE_V2
-			PWMV2_Type *pwm_x  = (PWMV2_Type *)action_cache[actions].base;
-			TRGM_Type  *trgm_x = (TRGM_Type  *)action_cache[actions].trgm_base;
-
-			pwmv2_issue_shadow_register_lock_event(pwm_x);
-
-			trgm_output_update_source(trgm_x, action_cache[actions].trgm_output,
-			                          HPM_TRGM0_INPUT_SRC_VDD);
-			trgm_output_update_source(trgm_x, action_cache[actions].trgm_output,
-			                          HPM_TRGM0_INPUT_SRC_VSS);
-#else
-			pwm_issue_shadow_register_lock_event((PWM_Type *)action_cache[actions].base);
-
-			trgm_output_update_source((TRGM_Type *)action_cache[actions].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 1);
-			trgm_output_update_source((TRGM_Type *)action_cache[actions].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 0);
+		} else
 #endif
+		{
+			trgm_output_update_source(trgm_x, io_timers[timer].trgm_output, HPM_TRGM0_INPUT_SRC_VDD);
+			fenceiorw();
+			up_udelay(1); /* Give the PWM clock domain time to sample TRIG_IN0. */
+			trgm_output_update_source(trgm_x, io_timers[timer].trgm_output, HPM_TRGM0_INPUT_SRC_VSS);
 		}
-
-		px4_leave_critical_section(flags);
+		fenceiorw();
+		/* Leave a low interval before reloading, including HRT quantization. */
+		oneshot_next_trigger[timer] = hrt_absolute_time() + pulse_us + 2u;
+#else
+		pwm_issue_shadow_register_lock_event((PWM_Type *)io_timers[timer].base);
+		trgm_output_update_source((TRGM_Type *)io_timers[timer].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 1);
+		trgm_output_update_source((TRGM_Type *)io_timers[timer].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 0);
+#endif
 	}
-
+	px4_leave_critical_section(flags);
 }
 
 int io_timer_init_timer(unsigned timer, io_timer_channel_mode_t mode)
@@ -676,15 +828,27 @@ int io_timer_init_timer(unsigned timer, io_timer_channel_mode_t mode)
 		/* disable the timer (stop all counters in this PWMv2 instance) */
 		pwmv2_disable_multi_counter_sync(pwm_x, 0x0F);
 
-		/* PWM 模式走自然 reload；oneshot 模式所需的 trigger reload 由 io_timer_set_oneshot_mode 单独开启 */
-		pwmv2_counter_disable_reload_by_trig(pwm_x, pwm_counter_0);
+		/* PWM 模式走自然 reload；oneshot 模式所需的 trigger reload 由 io_timer_set_oneshot_mode 单独开启。
+		 * 初始化时关闭该 timer 所有通道对应 counter 的 trigger reload。 */
+		uint8_t counter_mask = io_timer_counter_mask(get_timer_channels(timer));
+
+		for (pwm_counter_t counter = pwm_counter_0; counter <= pwm_counter_3; counter++) {
+			if (counter_mask & (1u << counter)) {
+				pwmv2_counter_disable_reload_by_trig(pwm_x, counter);
+			}
+		}
 
 		/* use shadow registers so oneshot config can be issued by lock event */
 		pwmv2_enable_shadow_lock_feature(pwm_x);
 
 		trgm_output_t cfg = {0};
 		cfg.invert = 0;
-		cfg.type   = trgm_output_same_as_input;     /* 由软件直接驱动电平 */
+		/* Software-driven level: io_timer_trigger() toggles TRIGOSEL between
+		 * VDD and VSS, so the output is a real high pulse that TRIG_IN0 can
+		 * sample. pulse_at_input_rising_edge would try to detect an edge on
+		 * the selected constant source instead, which is fragile for a
+		 * back-to-back VDD/VSS write and can produce no reload pulse at all. */
+		cfg.type   = trgm_output_same_as_input;
 		cfg.input  = HPM_TRGM0_INPUT_SRC_VSS;       /* 默认低 */
 		trgm_output_config((TRGM_Type *)io_timers[timer].trgm_base,
 				io_timers[timer].trgm_output, &cfg);
@@ -701,6 +865,9 @@ int io_timer_init_timer(unsigned timer, io_timer_channel_mode_t mode)
 		 */
 
 		timer_set_rate(timer, 50);
+		if (mode == IOTimerChanMode_OneShot) {
+			io_timer_set_oneshot_mode(timer, get_timer_channels(timer));
+		}
 
 		/*
 		 * Note that the timer is left disabled with IRQ subs installed
@@ -749,6 +916,11 @@ int io_timer_set_pwm_rate(unsigned timer, unsigned rate)
 	if (timer_allocations[timer] != IOTimerChanMode_PWMOut && timer_allocations[timer] != IOTimerChanMode_OneShot) {
 		return -EINVAL;
 	}
+	irqstate_t flags = px4_enter_critical_section();
+	/* Keep the timer's original allocation while switching output protocols.
+	 * up_pwm_servo_init() allocates PWMOut before setting OneShot rates, and
+	 * uses PWMOut again on restart. The channel allocations below record the
+	 * current protocol; changing timer ownership here would reject that init. */
 
 	/* Get the channel bits that belong to the timer and are in PWM or OneShot mode */
 
@@ -781,6 +953,7 @@ int io_timer_set_pwm_rate(unsigned timer, unsigned rate)
 		}
 	}
 
+	px4_leave_critical_section(flags);
 	return OK;
 
 }
@@ -791,6 +964,13 @@ int io_timer_channel_init(unsigned channel, io_timer_channel_mode_t mode,
 	if (io_timer_validate_channel_index(channel) != 0) {
 		return -EINVAL;
 	}
+
+#if HPM_PWM_USE_V2
+	/* CMP[0..15] and PWM[0..7] are the fixed output-capable channels. */
+	if (timer_io_channels[channel].timer_channel >= 8u) {
+		return -EINVAL;
+	}
+#endif
 
 	uint32_t gpio = 0;
 
@@ -879,12 +1059,12 @@ int io_timer_channel_init(unsigned channel, io_timer_channel_mode_t mode,
 		cmp_config[0].cmp_source = cmp_value_from_shadow_val;
 		/* +1 offset matches io_timer_set_oneshot_mode() and keeps channel shadows away
 		 * from the reserved reload shadow index. */
-		cmp_config[0].cmp_source_index = (uint8_t)(channel * 2 + 1);
+		cmp_config[0].cmp_source_index = io_timer_cmp_index(channel) + 1u;
 
 		cmp_config[1].mode = 0;
 		cmp_config[1].cmp = 0xFFFFFF;
 		cmp_config[1].cmp_source = cmp_value_from_shadow_val;
-		cmp_config[1].cmp_source_index = (uint8_t)(channel * 2 + 2);
+		cmp_config[1].cmp_source_index = io_timer_cmp_index(channel) + 2u;
 
 		if (mode == IOTimerChanMode_PWMOut) {
 			cmp_config[0].update_trigger = pwm_shadow_register_update_on_reload;
@@ -895,7 +1075,7 @@ int io_timer_channel_init(unsigned channel, io_timer_channel_mode_t mode,
 		}
 
 		if (status_success != pwmv2_setup_waveform(pwm_x, timer_io_channels[channel].timer_channel, &pwm_config,
-							   channel * 2, &cmp_config[0], 2)) {
+							   io_timer_cmp_index(channel), &cmp_config[0], 2)) {
 			printf("failed to setup waveform\n");
 		}
 
@@ -977,117 +1157,82 @@ int io_timer_set_enable(bool state, io_timer_channel_mode_t mode, io_timer_chann
 		return -EINVAL;
 	}
 
-	/* Was the request for all channels in this mode ?*/
-
+	irqstate_t flags = px4_enter_critical_section();
+#if HPM_PWM_USE_V2
+	io_timer_channel_allocation_t previous_enabled = enabled_channels;
+#endif
 	if (masks == IO_TIMER_ALL_MODES_CHANNELS) {
-
-		/* Yes - we provide them */
-
 		masks = channel_allocations[mode];
-
 	} else {
-
-		/* No - caller provided mask */
-
-		/* Only allow the channels in that mode to be affected */
-
 		masks &= channel_allocations[mode];
-
 	}
 
-	if (masks) {
-		struct {
-			uint32_t base;
-			uint32_t trgm_base;
-#if HPM_PWM_USE_V2
-			uint8_t  trgm_output;
-#endif
-			uint32_t io_index;
-			uint32_t gpios[MAX_TIMER_IO_CHANNELS];
-		} action_cache[MAX_IO_TIMERS];
+	if (state) {
+		enabled_channels |= masks;
+	} else {
+		enabled_channels &= ~masks;
+	}
 
-		unsigned int actions = 0;
-		memset(action_cache, 0, sizeof(action_cache));
-
-		for (int timer = 0; timer < MAX_IO_TIMERS && io_timers[timer].base != 0; timer++) {
-			if (action_cache[actions].base == 0) {
-				action_cache[actions].base = io_timers[timer].base;
-				action_cache[actions].trgm_base = io_timers[timer].trgm_base;
-#if HPM_PWM_USE_V2
-				action_cache[actions].trgm_output = io_timers[timer].trgm_output;
-#endif
-			} else if (action_cache[actions].base != io_timers[timer].base) {
-				actions++;
-				action_cache[actions].base = io_timers[timer].base;
-				action_cache[actions].trgm_base = io_timers[timer].trgm_base;
-#if HPM_PWM_USE_V2
-				action_cache[actions].trgm_output = io_timers[timer].trgm_output;
-#endif
-			}
+	for (unsigned timer = 0; timer < MAX_IO_TIMERS; timer++) {
+		uint32_t group = get_timer_channels(timer);
+		uint32_t selected = group & masks;
+		if (selected == 0u) {
+			continue;
 		}
 
-		int chan_index = 0;
-
-		for (actions = 0; actions < MAX_IO_TIMERS; actions++) {
-			if (action_cache[actions].base == 0) {
-				// All have been processed
-				break;
+		for (unsigned channel = 0; channel < MAX_TIMER_IO_CHANNELS; channel++) {
+			if (!(selected & (1u << channel))) {
+				continue;
 			}
 
-			for (; masks != 0 && chan_index < MAX_TIMER_IO_CHANNELS; chan_index++) {
-
-				if (masks & (1 << chan_index)) {
-
-					if (io_timers[timer_io_channels[chan_index].timer_index].base != action_cache[actions].base) {
-						break;
-					}
-
-					masks &= ~(1 << chan_index);
-
-					action_cache[actions].gpios[action_cache[actions].io_index++] = timer_io_channels[chan_index].gpio_out;
-				}
-			}
-		}
-
-		irqstate_t flags = px4_enter_critical_section();
-
-		for (actions = 0; actions < arraySize(action_cache); actions++) {
-			if (action_cache[actions].base == 0) {
-				break;
-			}
-
-			for (unsigned int index = 0; index < action_cache[actions].io_index; index++) {
-				if (action_cache[actions].gpios[index]) {
-					px4_arch_configgpio(action_cache[actions].gpios[index]);
-				}
+			if (state) {
+				px4_arch_configgpio(timer_io_channels[channel].gpio_out);
 			}
 #if HPM_PWM_USE_V2
-			PWMV2_Type *pwm_x = (PWMV2_Type *)action_cache[actions].base;
-			TRGM_Type  *trgm  = (TRGM_Type *)action_cache[actions].trgm_base;
-			/* 产生一个 TRIG_IN 脉冲，触发该 PWMv2 计数器重新装载 */
-			trgm_output_update_source(trgm, action_cache[actions].trgm_output, 1);
-			trgm_output_update_source(trgm, action_cache[actions].trgm_output, 0);
-
-			/* 使能 PWMv2 计数器（等价于 PWMv1 的 pwm_start_counter） */
-			pwmv2_enable_counter(pwm_x, pwm_counter_0);
-			pwmv2_enable_counter(pwm_x, pwm_counter_1);
-			/* pwmv2_enable_counter() 只让计数器开始计时；真正开始输出 waveform 还需要写
-			 * CNT_GLBCFG.CNT_SW_START（一次性 write-only, auto clear, "at next reload point"）。
-			 * 没这一步的话 PWM 状态机永远停在 idle，输出一直拉低。 */
-			pwmv2_start_pwm_output(pwm_x, pwm_counter_0);
-			pwmv2_start_pwm_output(pwm_x, pwm_counter_1);
+			PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
+			pwm_channel_t output = (pwm_channel_t)timer_io_channels[channel].timer_channel;
+			if (state) {
+				pwmv2_channel_enable_output(pwm_x, output);
+			} else {
+				pwmv2_channel_disable_output(pwm_x, output);
+			}
 #else
-			trgm_output_update_source((TRGM_Type *)action_cache[actions].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 1);
-			trgm_output_update_source((TRGM_Type *)action_cache[actions].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 0);
-			pwm_start_counter((PWM_Type *)action_cache[actions].base);
+			if (state) {
+				pwm_enable_output((PWM_Type *)io_timers[timer].base, timer_io_channels[channel].timer_channel);
+			} else {
+				pwm_disable_output((PWM_Type *)io_timers[timer].base, timer_io_channels[channel].timer_channel);
+			}
 #endif
 		}
 
-		px4_leave_critical_section(flags);
+#if HPM_PWM_USE_V2
+		PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
+		uint8_t selected_counters = io_timer_counter_mask(selected);
+		if (state) {
+			uint8_t starting = selected_counters & ~io_timer_counter_mask(previous_enabled & group);
+			pwm_x->CNT_GLBCFG |= PWMV2_CNT_GLBCFG_TIMER_ENABLE_SET(starting);
+			/* Start the PWM output state machine for all modes including OneShot.
+			 * The counter runs continuously; each pulse is produced by a TRIG_IN0
+			 * reload in io_timer_trigger(). Deferring this to a CNT_SW_START in
+			 * trigger() was fragile (start takes effect only at the next reload
+			 * point) and could leave the output stuck low. */
+			pwmv2_start_pwm_output_sync(pwm_x, starting);
+		} else {
+			uint8_t stopping = selected_counters & ~io_timer_counter_mask(enabled_channels & group);
+			pwmv2_disable_multi_counter_sync(pwm_x, stopping);
+		}
+#else
+		if (state) {
+			trgm_output_update_source((TRGM_Type *)io_timers[timer].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 1);
+			trgm_output_update_source((TRGM_Type *)io_timers[timer].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 0);
+			pwm_start_counter((PWM_Type *)io_timers[timer].base);
+		} else if ((enabled_channels & group) == 0u) {
+			pwm_stop_counter((PWM_Type *)io_timers[timer].base);
+		}
+#endif
 	}
-
+	px4_leave_critical_section(flags);
 	return 0;
-
 }
 
 int io_timer_set_ccr(unsigned channel, uint16_t value)     // value in 1us, oneshot125 should be div8
@@ -1116,11 +1261,17 @@ int io_timer_set_ccr(unsigned channel, uint16_t value)     // value in 1us, ones
 			PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
 			pwmv2_shadow_register_unlock(pwm_x);
 			/* +1/+2 offset matches the CMP sources set by io_timer_channel_init() and
-			 * io_timer_set_oneshot_mode(); previously the rising-edge value (0) was
+			 * io_timer_set_oneshot_mode(); indices use the hardware output channel.
+			 * Previously the rising-edge value (0) was
 			 * being written into SHADOW_VAL[0] which doubles as CNT[0] reload value. */
-			pwmv2_set_shadow_val(pwm_x, (uint8_t)(channel * 2 + 1), 0,   0, false);
-			pwmv2_set_shadow_val(pwm_x, (uint8_t)(channel * 2 + 2), ccr, 0, false);
-			pwmv2_shadow_register_lock(pwm_x);
+			pwmv2_set_shadow_val(pwm_x, io_timer_cmp_index(channel) + 1u, 0,   0, false);
+			pwmv2_set_shadow_val(pwm_x, io_timer_cmp_index(channel) + 2u, ccr, 0, false);
+			if (mode == IOTimerChanMode_OneShot) {
+				oneshot_staged_value[channel] = value;
+
+			} else {
+				pwmv2_shadow_register_lock(pwm_x);
+			}
 #else
 			pwm_cmp_update_cmp_value((PWM_Type *)io_timers[timer].base, channel * 2, 0, 0);
 			pwm_cmp_update_cmp_value((PWM_Type *)io_timers[timer].base, channel * 2+ 1, ccr , 0);
@@ -1145,7 +1296,7 @@ uint16_t io_channel_get_ccr(unsigned channel)     // return value in 1us
 		    (mode == IOTimerChanMode_Trigger)) {
 #if HPM_PWM_USE_V2
 			PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
-			value = pwmv2_get_cmp_working_status(pwm_x, (uint8_t)(channel * 2 + 1)) >> 8;
+			value = pwmv2_get_cmp_working_status(pwm_x, io_timer_cmp_index(channel) + 1u) >> 8;
 #else
 			value = pwm_cmp_get_cmp_value((PWM_Type *)io_timers[timer].base, channel * 2 + 1);
 #endif

@@ -57,7 +57,7 @@ static inline constexpr io_timers_t initIOTimer(Timer::Timer timer)
 		ret.trgm_base = HPM_TRGM0_BASE;
 		ret.clock_name = (uint32_t)clock_pwm0;
 		ret.vectorno =  HPM_IRQn_PWM0;
-		ret.trgm_output = TRGM_TRGOCFG_TRGM_P_08;	/* software-driven TRGM out to feed PWM0 counter reload trigger */
+		ret.trgm_output = TRGM_TRGOCFG_PWM0_TRIG_IN0;
 		break;
 
 	case Timer::PWM1:
@@ -65,7 +65,7 @@ static inline constexpr io_timers_t initIOTimer(Timer::Timer timer)
 		ret.trgm_base = HPM_TRGM0_BASE; /* HPM6E80 has only one TRGM module */
 		ret.clock_name = (uint32_t)clock_pwm1;
 		ret.vectorno =  HPM_IRQn_PWM1;
-		ret.trgm_output = TRGM_TRGOCFG_TRGM_P_10;	/* software-driven TRGM out to feed PWM1 counter reload trigger */
+		ret.trgm_output = TRGM_TRGOCFG_PWM1_TRIG_IN0;
 		break;
 
 	default: break;
@@ -73,4 +73,3 @@ static inline constexpr io_timers_t initIOTimer(Timer::Timer timer)
 
 	return ret;
 }
-
