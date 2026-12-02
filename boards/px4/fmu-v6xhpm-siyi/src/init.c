@@ -98,6 +98,10 @@ __BEGIN_DECLS
 extern void led_init(void);
 extern void led_on(int led);
 extern void led_off(int led);
+#ifndef CONFIG_HPM_SDXC0
+extern void board_init_adc12_pins(void);
+#endif
+extern void board_init_adc16_pins(void);
 
 extern uint8_t __vector_ram_start__[], __vector_ram_end__[], __vector_load_addr__[];
 extern uint8_t __bss_start__[], __bss_end__[];
@@ -249,6 +253,12 @@ hpm_boardinitialize(void)
 	px4_arch_configgpio(GPIO_SENSOR_POWER_EN1);
 	px4_arch_configgpio(GPIO_SENSOR_POWER_EN2);
 	px4_arch_configgpio(GPIO_SENSOR_POWER_EN3);
+
+	board_init_adc16_pins(); /* PE29: ADC3.INA2 */
+#ifndef CONFIG_HPM_SDXC0
+	/* PE28 (ADC0.VINP14) is also SDXC0.DATA2 in 4-bit mode. */
+	board_init_adc12_pins();
+#endif
 
 	px4_platform_init();
 

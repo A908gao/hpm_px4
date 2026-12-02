@@ -52,11 +52,12 @@ constexpr timer_io_channels_t timer_io_channels[MAX_TIMER_IO_CHANNELS] = {
 
 /*
  * Bidirectional DShot sample timers, indexed by io_timers[] (not PWM number).
- * Reserve GPTMR2/GPTMR3 for capture: GPTMR0 is the NuttX timer and GPTMR1
- * is the PX4 HRT. Each PWM group samples a single GPIO port (PortB here).
+ * GPTMR0 is the NuttX timer and GPTMR1 is the PX4 HRT. UAVCAN owns
+ * GPTMR2 channel 0; use its independent channel 1 for PWM0 capture.
+ * PWM1 capture uses GPTMR3 channel 0. Each group samples PortB.
  */
 constexpr bdshot_sample_timer_t bdshot_sample_timers[MAX_IO_TIMERS] = {
-	{ HPM_GPTMR2_BASE, 0, clock_gptmr2, HPM_DMA_SRC_GPTMR2_0 }, /* PWM0: outputs 1-2 */
+	{ HPM_GPTMR2_BASE, 1, clock_gptmr2, HPM_DMA_SRC_GPTMR2_1 }, /* PWM0: outputs 1-2 */
 	{ HPM_GPTMR3_BASE, 0, clock_gptmr3, HPM_DMA_SRC_GPTMR3_0 }, /* PWM1: outputs 3-4 */
 };
 

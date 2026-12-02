@@ -6,7 +6,9 @@
 ENTRY(__start)
 
 STACK_SIZE = 768;  /* CONFIG_IDLETHREAD_STACKSIZE */
-HEAP_SIZE = 100K;
+/* Reserve DLM for the two DShot TX/RX buffer sets (16992 bytes), hot state
+ * and lookup data. Leave headroom for alignment and code/data size changes. */
+HEAP_SIZE = 80K;
 HEAP2_SIZE = 160K;
 
 MEMORY
@@ -322,5 +324,7 @@ SECTIONS
     __fw_size__ = SIZEOF(.start) + SIZEOF(.vectors) + SIZEOF(.rel) + SIZEOF(.text) + SIZEOF(.data) + SIZEOF(.fast) + SIZEOF(.axi_ram_code) + SIZEOF(.tdata)
                 + SIZEOF(.noncacheable.init) + SIZEOF(.fast_ram.init) + SIZEOF(.eh_frame) + SIZEOF(.eh_frame_hdr) + SIZEOF(.init_section);
     __last_addr__ = __fast_ram_init_load_addr__ + SIZEOF(.fast_ram.init);
+    /* c_startup uses memcpy before either RAM code section is initialized. */
+    ASSERT((memcpy >= ORIGIN(FLASH)) && (memcpy < (ORIGIN(FLASH) + LENGTH(FLASH))), "memcpy must stay in Flash for c_startup")
     ASSERT(((__fw_size__ <= LENGTH(FLASH)) && (__last_addr__ <= (ORIGIN(FLASH) + LENGTH(FLASH)))), "******  FAILED! FLASH does not have enough space!  ******")
 }

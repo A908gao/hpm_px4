@@ -61,6 +61,7 @@
 #include <nuttx/analog/adc.h>
 #include <nuttx/mm/gran.h>
 #include <chip.h>
+#include "hpm_iomux.h"
 
 #include <arch/board/board.h>
 #include "riscv_internal.h"
@@ -246,6 +247,13 @@ hpm_boardinitialize(void)
  __EXPORT int board_app_initialize(uintptr_t arg)
 {
 	printf("\n\nHPMicro PX4\n");
+
+	/* Battery sense inputs: PC15 (ADC0_INA11, current) and
+	 * PC16 (ADC0_INA12, voltage) are pure analog inputs.
+	 */
+
+	HPM_IOC->PAD[IOC_PAD_PC15].FUNC_CTL = IOC_PAD_FUNC_CTL_ANALOG_MASK;
+	HPM_IOC->PAD[IOC_PAD_PC16].FUNC_CTL = IOC_PAD_FUNC_CTL_ANALOG_MASK;
 
 	px4_platform_init();
 

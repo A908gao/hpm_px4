@@ -21,23 +21,11 @@
 *modules__sensors.a:*(.text.*SubscriptionCallbackWorkItem*)
 *modules__sensors.a:*(.text.*Subscription6update*)
 *modules__sensors.a:*(.text.*ModuleParams16updateParamsImplEv)
-*modules__sensors.a:*(.text.*matrix.*QuaternionIfE.*operator\*)
-*modules__sensors.a:*(.text.*matrix.*DcmIfE.*)
-*modules__sensors.a:*(.text.*matrix.*EulerIfE.*)
-*modules__sensors.a:*(.text.*matrix.*QuaternionIfE.*inversed*)
-*modules__sensors.a:*(.text.*matrix.*AxisAngleIfE.*)
-*modules__sensors.a:*(.text.*matrix.*Vector3IfE.*operator\*)
-*PositionControl.a:*(.text.*_ZN14PositionControl6updateEf)      /* update(float) - 每周期 */
-*PositionControl.a:*(.text.*_ZN14PositionControl14_velocityControlEf)  /* _velocityControl */
-*PositionControl.a:*(.text.*_ZN14PositionControl14_positionControlEv)  /* _positionControl */
-*PositionControl.a:*(.text.*_ZN14PositionControl19_accelerationControlEv) /* _accelerationControl */
-*PositionControl.a:*(.text.*_ZN14PositionControl16getAttitudeSetpointER21vehicle_attitude_setpoint_sE) /* getAttitudeSetpoint */
-*PositionControl.a:*(.text.*_ZN14PositionControl8setStateERK17PositionControlStatesE) /* setState */
-*PositionControl.a:*(.text.*_ZN14PositionControl14updateHoverThrustEf) /* updateHoverThrust */
-*PositionControl.a:*(.text.*_ZN14PositionControl13setInputSetpointERK18trajectory_setpoint_sE) /* setInputSetpoint */
+/* Shared matrix leaves use the mangled-name selections in
+ * ilm_code_includes.ld. Demangled forms such as "matrix.*...operator*"
+ * do not match GCC's .text._ZN... section names. */
+/* PositionControl's periodic core is selected by ilm_code_includes.ld. */
 *PositionControl.a:*(.text.*_ZN11ControlMath*)                      /* ControlMath工具函数 */
-*PositionControl.a:*(.text.*_ZN14PositionControl9_inputValidEv)     /* _inputValid */
-*PositionControl.a:*(.text.*_ZN14PositionControl21getLocalPositionSetpointER25vehicle_local_position_setpoint_sE) /* getLocalPositionSetpoint */
 *ActuatorEffectiveness.a:*(.text.*updateSetpoint*)           /* updateSetpoint - 核心函数 */
 *ActuatorEffectiveness.a:*(.text.*getEffectivenessMatrix*)   /* getEffectivenessMatrix */
 *ActuatorEffectiveness.a:*(.text.*setFlightPhase*)          /* setFlightPhase */
@@ -47,9 +35,44 @@
 *modules__flight_mode_manager.a:*(.text*)
 *modules__mc_pos_control.a:*(.text*)
 
-*drivers__imu__invensense__icm20602.a:*(.text .text*)
-*libdrivers__barometer__bmp388.a:*(.text*)      /* bmp388/bmp390 气压计 */
-*libdrivers__magnetometer__bosch__bmm350.a:*(.text*)  /* bmm350 磁力计 */
+/* FlightTask libraries are separate archives from flight_mode_manager.
+ * Their per-cycle helpers previously fell through to Flash. Common/task
+ * entry points selected by ILM take precedence over these mode helpers. */
+*FlightTaskManual*.a:*(.text.*_update* .text.*_scaleSticks* .text.*_respect* .text.*_terrainFollowing*)
+
+/* Task construction/destruction runs on the FMM cycle whenever the active
+ * task changes or a task is rebuilt. Keep the parameter-loading leaves and
+ * destructors in RAM instead of leaving them in Flash. */
+*FlightTask*.a:*(.text.*updateParamsImpl*)
+*FlightTask*.a:*(.text._ZN*FlightTask*D[012]Ev)
+
+/* Actual SEKORM IMU hot path. Startup/configuration/status stay in Flash;
+ * RunImpl and DRDY are selected into ILM before this file is processed. */
+*drivers__imu__invensense__icm42688p.a:*(.text.*ICM42688P*FIFO* .text.*ICM42688P*Process*)
+*drivers__imu__invensense__icm42688p.a:*(.text.*ICM42688P*RegisterRead* .text.*ICM42688P*RegisterWrite*)
+*drivers__imu__invensense__icm42688p.a:*(.text.*ICM42688P*RegisterCheck* .text.*ICM42688P*SelectRegisterBank*)
+
+/* rc.board_sensors starts MMC5983MA on I2C2 and MS5611 on I2C1, not the
+ * EVK's BMM350/BMP388. Select recurring paths, not entire driver archives.
+ * Match the I2CSPIDriver::Run wrappers as well as each driver's RunImpl. */
+*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*I2CSPIDriverI9MMC5983MAE3Run*)
+*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA7RunImpl* .text.*MMC5983MA12publish_data*)
+*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA13read_register* .text.*MMC5983MA19read_register_block* .text.*MMC5983MA14write_register*)
+*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA_I2C4read* .text.*MMC5983MA_I2C5write*)
+*drivers_magnetometer.a:*(.text.*PX4Magnetometer6update*)
+
+*drivers__barometer__ms5611.a:*(.text.*I2CSPIDriverI6MS5611E3Run*)
+*drivers__barometer__ms5611.a:*(.text.*MS56117RunImpl* .text.*MS56117measure* .text.*MS56117collect*)
+*drivers__barometer__ms5611.a:*(.text.*MS5611_I2C4read* .text.*MS5611_I2C5ioctl* .text.*MS5611_I2C8_measure*)
+
+/* These buses service hundreds of sensor transactions per second. Place
+ * the NuttX adapter and the SDK's recurring DMA/phase paths here as well
+ * as the sensor-level methods above. Probe and bus initialization stay XIP. */
+*hpm_i2c_master.o(.text.hpm_i2c_transfer* .text.hpm_i2c_init .text.hpm_i2c_init.*)
+*hpm_i2c_master.o(.text.hpm_i2c_wait_for_dma_complete* .text.hpm_i2c_dma_tc_callback*)
+*hpm_i2c.o(.text.hpm_i2c_master_*_nonblocking*)
+*hpm_i2c.o(.text.hpm_i2c_read_trigger_dma* .text.hpm_i2c_write_trigger_dma* .text.hpm_i2c_master_phase_config*)
+*hpm_clock_drv.o(.text.clock_get_frequency*)
 
 *data_validator.a:*(.text.*DataValidator*put*)
 *data_validator.a:*(.text.*DataValidator*confidence*)

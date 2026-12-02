@@ -127,8 +127,8 @@ io_timer_channel_allocation_t channel_allocations[IOTimerChanModeSize] = { UINT1
 typedef uint8_t io_timer_allocation_t; /* big enough to hold MAX_IO_TIMERS */
 
 io_timer_channel_allocation_t timer_allocations[MAX_IO_TIMERS] = { };
-/* Track output enables separately from channel ownership. Two PWMv2 outputs
- * share a counter, so disabling one must not stop its enabled neighbour. */
+/* Track output enables separately from ownership so disabling one output
+ * does not stop a counter shared with another enabled output. */
 static io_timer_channel_allocation_t enabled_channels;
 
 #if HPM_PWM_USE_V2
@@ -1102,7 +1102,8 @@ int io_timer_channel_init(unsigned channel, io_timer_channel_mode_t mode,
 		pwm_config_t pwm_config;
 
 		pwm_get_default_pwm_config((PWM_Type *)io_timers[timer].base, &pwm_config);
-		pwm_config.enable_output = true;
+		/* Outputs stay muted until io_timer_set_enable() explicitly arms them. */
+		pwm_config.enable_output = false;
 
 		cmp_config[0].mode = pwm_cmp_mode_output_compare;
 		cmp_config[0].cmp = 0xFFFFFF;
@@ -1158,9 +1159,8 @@ int io_timer_set_enable(bool state, io_timer_channel_mode_t mode, io_timer_chann
 	}
 
 	irqstate_t flags = px4_enter_critical_section();
-#if HPM_PWM_USE_V2
+
 	io_timer_channel_allocation_t previous_enabled = enabled_channels;
-#endif
 	if (masks == IO_TIMER_ALL_MODES_CHANNELS) {
 		masks = channel_allocations[mode];
 	} else {
@@ -1180,6 +1180,13 @@ int io_timer_set_enable(bool state, io_timer_channel_mode_t mode, io_timer_chann
 			continue;
 		}
 
+#if HPM_PWM_USE_V2
+		PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
+#else
+		PWM_Type *pwm = (PWM_Type *)io_timers[timer].base;
+		TRGM_Type *trgm = (TRGM_Type *)io_timers[timer].trgm_base;
+#endif
+
 		for (unsigned channel = 0; channel < MAX_TIMER_IO_CHANNELS; channel++) {
 			if (!(selected & (1u << channel))) {
 				continue;
@@ -1189,7 +1196,6 @@ int io_timer_set_enable(bool state, io_timer_channel_mode_t mode, io_timer_chann
 				px4_arch_configgpio(timer_io_channels[channel].gpio_out);
 			}
 #if HPM_PWM_USE_V2
-			PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
 			pwm_channel_t output = (pwm_channel_t)timer_io_channels[channel].timer_channel;
 			if (state) {
 				pwmv2_channel_enable_output(pwm_x, output);
@@ -1197,16 +1203,27 @@ int io_timer_set_enable(bool state, io_timer_channel_mode_t mode, io_timer_chann
 				pwmv2_channel_disable_output(pwm_x, output);
 			}
 #else
-			if (state) {
-				pwm_enable_output((PWM_Type *)io_timers[timer].base, timer_io_channels[channel].timer_channel);
-			} else {
-				pwm_disable_output((PWM_Type *)io_timers[timer].base, timer_io_channels[channel].timer_channel);
+			uint8_t output = timer_io_channels[channel].timer_channel;
+
+			if (output < PWM_SOC_PWM_MAX_COUNT) {
+				if (state) {
+					pwm_enable_output(pwm, output);
+				} else {
+					pwm_disable_output(pwm, output);
+				}
+			} else if (timer_io_channels[channel].trgm_px != PWM_CH_TRGM_NOT_USED) {
+				uint32_t pin_mask = 1u << timer_io_channels[channel].trgm_px;
+
+				if (state) {
+					trgm_enable_io_output(trgm, pin_mask);
+				} else {
+					trgm_disable_io_output(trgm, pin_mask);
+				}
 			}
 #endif
 		}
 
 #if HPM_PWM_USE_V2
-		PWMV2_Type *pwm_x = (PWMV2_Type *)io_timers[timer].base;
 		uint8_t selected_counters = io_timer_counter_mask(selected);
 		if (state) {
 			uint8_t starting = selected_counters & ~io_timer_counter_mask(previous_enabled & group);
@@ -1222,15 +1239,16 @@ int io_timer_set_enable(bool state, io_timer_channel_mode_t mode, io_timer_chann
 			pwmv2_disable_multi_counter_sync(pwm_x, stopping);
 		}
 #else
-		if (state) {
-			trgm_output_update_source((TRGM_Type *)io_timers[timer].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 1);
-			trgm_output_update_source((TRGM_Type *)io_timers[timer].trgm_base, TRGM_TRGOCFG_PWM_SYNCI, 0);
-			pwm_start_counter((PWM_Type *)io_timers[timer].base);
-		} else if ((enabled_channels & group) == 0u) {
-			pwm_stop_counter((PWM_Type *)io_timers[timer].base);
+		if (state && (previous_enabled & group) == 0u) {
+			trgm_output_update_source(trgm, TRGM_TRGOCFG_PWM_SYNCI, 1);
+			trgm_output_update_source(trgm, TRGM_TRGOCFG_PWM_SYNCI, 0);
+			pwm_start_counter(pwm);
+		} else if (!state && (enabled_channels & group) == 0u) {
+			pwm_stop_counter(pwm);
 		}
 #endif
 	}
+
 	px4_leave_critical_section(flags);
 	return 0;
 }

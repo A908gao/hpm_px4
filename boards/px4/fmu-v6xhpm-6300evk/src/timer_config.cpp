@@ -53,17 +53,16 @@ constexpr timer_io_channels_t timer_io_channels[MAX_TIMER_IO_CHANNELS] = {
 /*
  * Bidirectional DShot oversampling sample timers, one per io_timers[] entry.
  *
- * The GPTMR counter is shared by all channels of an instance, and GPTMR0
- * ch0 is the NuttX /dev/timer0 while GPTMR1 is the PX4 HRT, so the capture
- * uses the completely free GPTMR2/GPTMR3 instances. A zero
+ * GPTMR channels have independent counters. GPTMR0 ch0 is the NuttX
+ * /dev/timer0 and GPTMR1 ch1 is the PX4 HRT. UAVCAN uses GPTMR2 ch0,
+ * so PWM0 capture uses GPTMR2 ch1 with its matching DMA request. A zero
  * sample_gptmr_base disables bidirectional mode for that timer (plain
  * one-way DShot).
  */
 constexpr bdshot_sample_timer_t bdshot_sample_timers[MAX_IO_TIMERS] = {
-	{ HPM_GPTMR2_BASE, 0, clock_gptmr2, HPM_DMA_SRC_GPTMR2_0 }, /* PWM0 */
+	{ HPM_GPTMR2_BASE, 1, clock_gptmr2, HPM_DMA_SRC_GPTMR2_1 }, /* PWM0 */
 	{ HPM_GPTMR3_BASE, 0, clock_gptmr3, HPM_DMA_SRC_GPTMR3_0 }, /* PWM1 */
 };
 
 constexpr io_timers_channel_mapping_t io_timers_channel_mapping =
 	initIOTimerChannelMapping(io_timers, timer_io_channels);
-

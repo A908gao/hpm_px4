@@ -27,17 +27,8 @@
 *modules__sensors.a:*(.text.*matrix.*QuaternionIfE.*inversed*)
 *modules__sensors.a:*(.text.*matrix.*AxisAngleIfE.*)
 *modules__sensors.a:*(.text.*matrix.*Vector3IfE.*operator\*)
-*PositionControl.a:*(.text.*_ZN14PositionControl6updateEf)      /* update(float) - 每周期 */
-*PositionControl.a:*(.text.*_ZN14PositionControl14_velocityControlEf)  /* _velocityControl */
-*PositionControl.a:*(.text.*_ZN14PositionControl14_positionControlEv)  /* _positionControl */
-*PositionControl.a:*(.text.*_ZN14PositionControl19_accelerationControlEv) /* _accelerationControl */
-*PositionControl.a:*(.text.*_ZN14PositionControl16getAttitudeSetpointER21vehicle_attitude_setpoint_sE) /* getAttitudeSetpoint */
-*PositionControl.a:*(.text.*_ZN14PositionControl8setStateERK17PositionControlStatesE) /* setState */
-*PositionControl.a:*(.text.*_ZN14PositionControl14updateHoverThrustEf) /* updateHoverThrust */
-*PositionControl.a:*(.text.*_ZN14PositionControl13setInputSetpointERK18trajectory_setpoint_sE) /* setInputSetpoint */
+/* PositionControl's periodic core is selected by ilm_code_includes.ld. */
 *PositionControl.a:*(.text.*_ZN11ControlMath*)                      /* ControlMath工具函数 */
-*PositionControl.a:*(.text.*_ZN14PositionControl9_inputValidEv)     /* _inputValid */
-*PositionControl.a:*(.text.*_ZN14PositionControl21getLocalPositionSetpointER25vehicle_local_position_setpoint_sE) /* getLocalPositionSetpoint */
 *ActuatorEffectiveness.a:*(.text.*updateSetpoint*)           /* updateSetpoint - 核心函数 */
 *ActuatorEffectiveness.a:*(.text.*getEffectivenessMatrix*)   /* getEffectivenessMatrix */
 *ActuatorEffectiveness.a:*(.text.*setFlightPhase*)          /* setFlightPhase */

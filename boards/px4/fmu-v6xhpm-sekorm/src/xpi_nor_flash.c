@@ -39,9 +39,11 @@
 #include <nuttx/mtd/mtd.h>
 #include <nuttx/fs/ioctl.h>
 #include <nuttx/fs/fs.h>
+#include <nuttx/mutex.h>
 
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <px4_platform_common/px4_mtd.h>
 #include "px4_log.h"
@@ -115,18 +117,20 @@
  *      0 - 4MB / 1 - 8MB / 2 - 16MB
  */
 
-/* XPI1: data flash (XT25F128FSSIGU, 16MB QSPI) on HPM6360.
- * Probed in single-SPI mode by rom_xpi_nor_auto_config(), then switched to
- * 1-1-4 Quad for PP (0x32) and Read (0x6B, 8 dummy) in flexspi_attach().
+/* XPI1: data flash (XT25F128F or BY25Q128AS, 16MB QSPI) on HPM6360.
+ * Probe in single-SPI mode, explicitly enable and verify SR2.QE, then use
+ * 1-1-4 Quad for PP (0x32) and Read (0x6B, 8 dummy).
  *   header  = 0xfcf90001 (XPI_NOR_CFG_OPTION_TAG, 1 option word)
- *   option0 = 0x00000015 (probe=SFDP SDR, freq_opt=5 -> 100MHz)
- *   option1 = 0x00001000 (1st IO group, CA_CS0, default drive strength, 3.0V) */
+ *   option0 = 0x00000014 (probe=SFDP SDR, SPI only, freq_opt=4 -> 80MHz)
+ * Only option0 is consumed by this one-option-word configuration. */
 #define XPI1_NOR_OPT_HEADER   0xfcf90001UL
 #define XPI1_NOR_OPT0         0x00000014UL
 #define XPI1_NOR_OPT1         0x00001000UL
 
 /* XPI1 memory-mapped flash base (HPM6360: XPI0=0x80000000, XPI1=0x90000000) */
 #define XPI1_FLASH_BASE       0x90000000UL
+#define FLASH_QE_MASK         (1U << 1)
+#define FLASH_STATUS_TIMEOUT_MS 50U
 
 /****************************************************************************
  * Private Types
@@ -139,6 +143,7 @@ struct hpm_xpi_nor_dev_s {
 	uint32_t           sector_size;
 	uint32_t           page_size;
 	uint32_t           flash_size;
+	mutex_t            lock;
 };
 
 /****************************************************************************
@@ -169,15 +174,186 @@ static struct hpm_xpi_nor_dev_s g_xpi_nor = {
 		.name    = "hpm_xpi1_nor",
 	},
 	.xpibase = HPM_XPI1,
+	.lock = NXMUTEX_INITIALIZER,
 };
 
 /****************************************************************************
  * Private Functions
  ****************************************************************************/
 
-static ssize_t hpm_xpi_nor_read(struct mtd_dev_s *dev, off_t offset, size_t nbytes, uint8_t *buffer)
+/* Equivalent to the SDK xpi_send_cmd/xpi_read_data/xpi_write_data helpers.
+ * Keep the instruction operands identical to xpi_util (READ/WRITE operand 4).
+ * XPI1 is independent of the XPI0 device used for executing the firmware.
+ */
+static hpm_stat_t hpm_xpi_nor_transfer(struct hpm_xpi_nor_dev_s *priv, const xpi_instr_seq_t *seq,
+				     xpi_apb_xfer_type_t type, uint32_t offset, uint32_t *buffer, uint32_t size)
 {
-	struct hpm_xpi_nor_dev_s *priv = (struct hpm_xpi_nor_dev_s *)dev;
+	xpi_xfer_ctx_t xfer = {0};
+	xfer.addr = offset;
+	xfer.channel = xpi_xfer_channel_auto;
+	xfer.cmd_type = type;
+	xfer.seq_idx = 1;
+	xfer.seq_num = 1;
+	xfer.buf = buffer;
+	xfer.xfer_size = size;
+
+	hpm_stat_t status = ROM_API_TABLE_ROOT->xpi_driver_if->update_instr_table(priv->xpibase, seq->entry, 1, 1);
+
+	if (status == status_success) {
+		status = ROM_API_TABLE_ROOT->xpi_driver_if->transfer_blocking(priv->xpibase, &xfer);
+	}
+
+	return status;
+}
+
+static hpm_stat_t hpm_xpi_nor_read_register(struct hpm_xpi_nor_dev_s *priv, uint8_t command,
+		uint32_t *value, uint32_t size)
+{
+	const xpi_instr_seq_t seq = { .entry = {
+		XPI_INSTR_SEQ(XPI_PHASE_CMD_SDR, XPI_1PAD, command, XPI_PHASE_READ_SDR, XPI_1PAD, 4),
+		0, 0, 0,
+	} };
+	*value = 0;
+	return hpm_xpi_nor_transfer(priv, &seq, xpi_apb_xfer_type_read, 0, value, size);
+}
+
+static hpm_stat_t hpm_xpi_nor_read_status(struct hpm_xpi_nor_dev_s *priv, uint8_t sr[3])
+{
+	static const uint8_t commands[] = {0x05, 0x35, 0x15};
+
+	for (unsigned i = 0; i < sizeof(commands); ++i) {
+		uint32_t value;
+		hpm_stat_t status = hpm_xpi_nor_read_register(priv, commands[i], &value, 1);
+
+		if (status != status_success) {
+			PX4_ERR("XPI1 NOR read SR%u failed: %d", i + 1, (int)status);
+			return status;
+		}
+
+		sr[i] = (uint8_t)value;
+	}
+
+	return status_success;
+}
+
+static hpm_stat_t hpm_xpi_nor_wait_ready(struct hpm_xpi_nor_dev_s *priv)
+{
+	uint32_t sr1 = 0;
+
+	for (unsigned elapsed = 0; elapsed <= FLASH_STATUS_TIMEOUT_MS; ++elapsed) {
+		hpm_stat_t status = hpm_xpi_nor_read_register(priv, 0x05, &sr1, 1);
+
+		if (status != status_success) {
+			PX4_ERR("XPI1 NOR poll WIP failed: %d", (int)status);
+			return status;
+		}
+
+		if ((sr1 & 1U) == 0) {
+			return status_success;
+		}
+
+		if (elapsed < FLASH_STATUS_TIMEOUT_MS) {
+			usleep(1000);
+		}
+	}
+
+	PX4_ERR("XPI1 NOR WIP timeout: SR1=%02x", (unsigned)(sr1 & 0xffU));
+	return status_timeout;
+}
+
+static hpm_stat_t hpm_xpi_nor_enable_quad(struct hpm_xpi_nor_dev_s *priv)
+{
+	uint32_t id;
+	hpm_stat_t status = hpm_xpi_nor_read_register(priv, 0x9f, &id, 3);
+
+	if (status != status_success) {
+		PX4_ERR("XPI1 NOR read JEDEC ID failed: %d", (int)status);
+		return status;
+	}
+
+	const uint8_t *bytes = (const uint8_t *)&id;
+	if ((bytes[0] != 0x0b && bytes[0] != 0x68) || bytes[1] != 0x40 || bytes[2] != 0x18) {
+		PX4_ERR("XPI1 NOR unsupported ID: %02x %02x %02x (expected 0b/68 40 18)",
+			(unsigned)bytes[0], (unsigned)bytes[1], (unsigned)bytes[2]);
+		return status_fail;
+	}
+
+	status = hpm_xpi_nor_wait_ready(priv);
+
+	if (status != status_success) {
+		return status;
+	}
+
+	uint8_t sr[3];
+	status = hpm_xpi_nor_read_status(priv, sr);
+
+	if (status != status_success) {
+		return status;
+	}
+
+	if ((sr[1] & FLASH_QE_MASK) == 0) {
+		const xpi_instr_seq_t write_enable = { .entry = {
+			XPI_INSTR_SEQ(XPI_PHASE_CMD_SDR, XPI_1PAD, 0x06, XPI_PHASE_STOP, XPI_1PAD, 0),
+			0, 0, 0,
+		} };
+		const xpi_instr_seq_t write_sr2 = { .entry = {
+			XPI_INSTR_SEQ(XPI_PHASE_CMD_SDR, XPI_1PAD, 0x31, XPI_PHASE_WRITE_SDR, XPI_1PAD, 4),
+			0, 0, 0,
+		} };
+		status = hpm_xpi_nor_transfer(priv, &write_enable, xpi_apb_xfer_type_cmd, 0, NULL, 0);
+
+		if (status != status_success) {
+			PX4_ERR("XPI1 NOR write enable for SR2 failed: %d", (int)status);
+			return status;
+		}
+
+		uint32_t sr1;
+		status = hpm_xpi_nor_read_register(priv, 0x05, &sr1, 1);
+
+		if (status != status_success) {
+			return status;
+		}
+
+		if ((sr1 & 2U) == 0) {
+			PX4_ERR("XPI1 NOR WEL not set: SR1=%02x", (unsigned)(sr1 & 0xffU));
+			return status_fail;
+		}
+
+		/* Both supported devices use SR2 bit 1 for QE.  Preserve protection
+		 * and OTP bits, and avoid a nonvolatile write when QE is already set.
+		 */
+		uint32_t new_sr2 = sr[1] | FLASH_QE_MASK;
+		status = hpm_xpi_nor_transfer(priv, &write_sr2, xpi_apb_xfer_type_write, 0, &new_sr2, 1);
+
+		if (status != status_success) {
+			PX4_ERR("XPI1 NOR write SR2 failed: %d", (int)status);
+			return status;
+		}
+
+		status = hpm_xpi_nor_wait_ready(priv);
+
+		if (status != status_success) {
+			return status;
+		}
+	}
+
+	status = hpm_xpi_nor_read_status(priv, sr);
+
+	if (status != status_success) {
+		return status;
+	}
+
+	if ((sr[1] & FLASH_QE_MASK) == 0) {
+		PX4_ERR("XPI1 NOR QE readback failed; check SRP protection and WP#");
+		return status_fail;
+	}
+
+	return status_success;
+}
+
+static ssize_t hpm_xpi_nor_read_data(struct hpm_xpi_nor_dev_s *priv, off_t offset,
+		size_t nbytes, uint8_t *buffer)
+{
 	hpm_stat_t status;
 
 	if (buffer == NULL || nbytes == 0) {
@@ -196,6 +372,20 @@ static ssize_t hpm_xpi_nor_read(struct mtd_dev_s *dev, off_t offset, size_t nbyt
 	return (ssize_t)nbytes;
 }
 
+static ssize_t hpm_xpi_nor_read(struct mtd_dev_s *dev, off_t offset, size_t nbytes, uint8_t *buffer)
+{
+	struct hpm_xpi_nor_dev_s *priv = (struct hpm_xpi_nor_dev_s *)dev;
+	int ret = nxmutex_lock(&priv->lock);
+
+	if (ret < 0) {
+		return ret;
+	}
+
+	ssize_t result = hpm_xpi_nor_read_data(priv, offset, nbytes, buffer);
+	nxmutex_unlock(&priv->lock);
+	return result;
+}
+
 static ssize_t hpm_xpi_nor_bread(struct mtd_dev_s *dev, off_t startblock, size_t nblocks, uint8_t *buffer)
 {
 	ssize_t nbytes;
@@ -206,9 +396,51 @@ static ssize_t hpm_xpi_nor_bread(struct mtd_dev_s *dev, off_t startblock, size_t
 	return (nbytes >= 0) ? (ssize_t)nblocks : nbytes;
 }
 
-static ssize_t hpm_xpi_nor_bwrite(struct mtd_dev_s *dev, off_t startblock, size_t nblocks, const uint8_t *buffer)
+/* Verify directly through ROM, not through the BCH character-device cache.
+ * A NULL expected buffer checks the erased state (all 0xff).
+ * Caller holds priv->lock throughout programming and readback verification.
+ */
+static int hpm_xpi_nor_verify(struct hpm_xpi_nor_dev_s *priv, uint32_t offset,
+		const uint8_t *expected, size_t nbytes)
 {
-	struct hpm_xpi_nor_dev_s *priv = (struct hpm_xpi_nor_dev_s *)dev;
+	uint32_t readback[32];
+	size_t verified = 0;
+
+	while (verified < nbytes) {
+		size_t chunk = nbytes - verified;
+
+		if (chunk > sizeof(readback)) {
+			chunk = sizeof(readback);
+		}
+
+		ssize_t ret = hpm_xpi_nor_read_data(priv, offset + verified, chunk, (uint8_t *)readback);
+
+		if (ret < 0) {
+			return (int)ret;
+		}
+
+		const uint8_t *bytes = (const uint8_t *)readback;
+
+		for (size_t i = 0; i < chunk; ++i) {
+			uint8_t wanted = expected ? expected[verified + i] : 0xff;
+
+			if (bytes[i] != wanted) {
+				PX4_ERR("XPI1 NOR %s verify failed @0x%lx: expected=%02x actual=%02x",
+					expected ? "program" : "erase", (unsigned long)(offset + verified + i),
+					(unsigned)wanted, (unsigned)bytes[i]);
+				return -EIO;
+			}
+		}
+
+		verified += chunk;
+	}
+
+	return OK;
+}
+
+static ssize_t hpm_xpi_nor_write_blocks(struct hpm_xpi_nor_dev_s *priv, off_t startblock,
+		size_t nblocks, const uint8_t *buffer)
+{
 	hpm_stat_t status;
 	off_t offset = startblock * priv->sector_size;
 	size_t nbytes = nblocks * priv->sector_size;
@@ -217,52 +449,52 @@ static ssize_t hpm_xpi_nor_bwrite(struct mtd_dev_s *dev, off_t startblock, size_
 		return -EINVAL;
 	}
 
-	for (size_t i = 0; i < nblocks; i++) {
-		status = rom_xpi_nor_erase_sector(priv->xpibase, xpi_xfer_channel_auto, &priv->nor_config,
-						 (uint32_t)(offset + (off_t)i * priv->sector_size));
+	/* Erase belongs to the MTD .erase operation. FTL calls it before
+	 * .bwrite; erasing here would erase every sector twice per FTL write.
+	 * The SDK passes a complete 4KB sector to this blocking API. The ROM
+	 * handles individual page programs; this is not the nonblocking page API.
+	 */
+	status = rom_xpi_nor_program(priv->xpibase, xpi_xfer_channel_auto, &priv->nor_config,
+				     (const uint32_t *)buffer, (uint32_t)offset, (uint32_t)nbytes);
 
-		if (status != status_success) {
-			PX4_ERR("XPI1 NOR bwrite erase_sector failed: %d @0x%lx", (int)status,
-				(unsigned long)(offset + (off_t)i * priv->sector_size));
-			return -EIO;
-		}
+	if (status != status_success) {
+		PX4_ERR("XPI1 NOR program failed: %d @0x%lx len=%lu", (int)status,
+			(unsigned long)offset, (unsigned long)nbytes);
+		return -EIO;
 	}
 
-	/* rom_xpi_nor_program is page-bound: a single call must not cross a
-	 * page boundary, and may only program up to one page worth of data.
-	 * Loop in page-sized chunks so the whole sector is actually programmed. */
-	const uint8_t *src = buffer;
-	off_t prog_offset = offset;
-	size_t remaining = nbytes;
+	int ret = hpm_xpi_nor_verify(priv, (uint32_t)offset, buffer, nbytes);
 
-	while (remaining > 0) {
-		size_t chunk = remaining;
-
-		if (chunk > priv->page_size) {
-			chunk = priv->page_size;
-		}
-
-		status = rom_xpi_nor_program(priv->xpibase, xpi_xfer_channel_auto, &priv->nor_config,
-					     (const uint32_t *)src, (uint32_t)prog_offset, (uint32_t)chunk);
-
-		if (status != status_success) {
-			PX4_ERR("XPI1 NOR program failed: %d @0x%lx len=%lu", (int)status,
-				(unsigned long)prog_offset, (unsigned long)chunk);
-			return -EIO;
-		}
-
-		src += chunk;
-		prog_offset += (off_t)chunk;
-		remaining -= chunk;
+	if (ret < 0) {
+		return ret;
 	}
 
 	return (ssize_t)nblocks;
+}
+
+static ssize_t hpm_xpi_nor_bwrite(struct mtd_dev_s *dev, off_t startblock, size_t nblocks, const uint8_t *buffer)
+{
+	struct hpm_xpi_nor_dev_s *priv = (struct hpm_xpi_nor_dev_s *)dev;
+	int ret = nxmutex_lock(&priv->lock);
+
+	if (ret < 0) {
+		return ret;
+	}
+
+	ssize_t result = hpm_xpi_nor_write_blocks(priv, startblock, nblocks, buffer);
+	nxmutex_unlock(&priv->lock);
+	return result;
 }
 
 static int hpm_xpi_nor_erase(struct mtd_dev_s *dev, off_t startblock, size_t nblocks)
 {
 	struct hpm_xpi_nor_dev_s *priv = (struct hpm_xpi_nor_dev_s *)dev;
 	hpm_stat_t status = status_success;
+	int ret = nxmutex_lock(&priv->lock);
+
+	if (ret < 0) {
+		return ret;
+	}
 
 	for (size_t i = 0; i < nblocks; i++) {
 		status = rom_xpi_nor_erase_sector(priv->xpibase, xpi_xfer_channel_auto, &priv->nor_config,
@@ -270,17 +502,26 @@ static int hpm_xpi_nor_erase(struct mtd_dev_s *dev, off_t startblock, size_t nbl
 
 		if (status != status_success) {
 			PX4_ERR("XPI1 NOR ERASE FAILED\n");
+			nxmutex_unlock(&priv->lock);
 			return -EIO;
 		}
 	}
 
+	nxmutex_unlock(&priv->lock);
 	return OK;
 }
 
 static int hpm_xpi_nor_erase_chip(struct hpm_xpi_nor_dev_s *priv)
 {
-	return (rom_xpi_nor_erase_chip(priv->xpibase, xpi_xfer_channel_auto, &priv->nor_config) == status_success) ?
-	       OK : -EIO;
+	int ret = nxmutex_lock(&priv->lock);
+
+	if (ret < 0) {
+		return ret;
+	}
+
+	hpm_stat_t status = rom_xpi_nor_erase_chip(priv->xpibase, xpi_xfer_channel_auto, &priv->nor_config);
+	nxmutex_unlock(&priv->lock);
+	return status == status_success ? OK : -EIO;
 }
 
 static int hpm_xpi_nor_ioctl(struct mtd_dev_s *dev, int cmd, unsigned long arg)
@@ -342,7 +583,7 @@ static int hpm_xpi_nor_ioctl(struct mtd_dev_s *dev, int cmd, unsigned long arg)
 int flexspi_attach(mtd_instance_s *instance)
 {
 	hpm_stat_t status;
-	xpi_nor_config_option_t cfg_option;
+	xpi_nor_config_option_t cfg_option = {0};
 	struct hpm_xpi_nor_dev_s *priv = &g_xpi_nor;
 
 	/* Configure XPI1 pins (XT25F128FSSIGU on XPI1 CA: D0=PB12 D1=PB15 D2=PB13 D3=PB16 SCLK=PB14 CS0=PB17) */
@@ -374,14 +615,24 @@ int flexspi_attach(mtd_instance_s *instance)
 		return -ENXIO;
 	}
 
+	status = hpm_xpi_nor_enable_quad(priv);
+
+	if (status != status_success) {
+		PX4_ERR("XPI1 NOR QE setup failed: %d", (int)status);
+		return -EIO;
+	}
+
+	/* Match xpi_util's sequence builders from the SDK reference.  The data
+	 * phase operand is 4, independently of the number of data pads.
+	 */
 	xpi_instr_seq_t pp_quad = { .entry = {
 		XPI_INSTR_SEQ(XPI_PHASE_CMD_SDR,   XPI_1PAD, 0x32, XPI_PHASE_RADDR_SDR, XPI_1PAD, 24),
-		XPI_INSTR_SEQ(XPI_PHASE_WRITE_SDR, XPI_4PADS, 0,   XPI_PHASE_STOP,      XPI_1PAD, 0),
+		XPI_INSTR_SEQ(XPI_PHASE_WRITE_SDR, XPI_4PADS, 4,   XPI_PHASE_STOP,      XPI_1PAD, 0),
 		0, 0,
 	} };
 	xpi_instr_seq_t read_quad = { .entry = {
 		XPI_INSTR_SEQ(XPI_PHASE_CMD_SDR,   XPI_1PAD, 0x6B, XPI_PHASE_RADDR_SDR, XPI_1PAD, 24),
-		XPI_INSTR_SEQ(XPI_PHASE_DUMMY_SDR, XPI_1PAD, 8,   XPI_PHASE_READ_SDR,  XPI_4PADS, 0),
+		XPI_INSTR_SEQ(XPI_PHASE_DUMMY_SDR, XPI_1PAD, 8,   XPI_PHASE_READ_SDR,  XPI_4PADS, 4),
 		XPI_INSTR_SEQ(XPI_PHASE_STOP,      XPI_1PAD, 0,   XPI_PHASE_STOP,      XPI_1PAD, 0),
 		0,
 	} };
@@ -416,9 +667,6 @@ int flexspi_attach(mtd_instance_s *instance)
 		PX4_ERR("XPI1 NOR get flash size failed: %d", (int)status);
 		return -ENXIO;
 	}
-
-	PX4_INFO("XPI1 NOR: size=%lu KB sector=%lu B page=%lu B",
-		 priv->flash_size / 1024, priv->sector_size, priv->page_size);
 
 	instance->mtd_dev = &priv->mtd;
 	return OK;

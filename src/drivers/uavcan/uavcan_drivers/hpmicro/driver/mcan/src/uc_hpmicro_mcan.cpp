@@ -499,10 +499,14 @@ uavcan::int16_t CanIface::send(const uavcan::CanFrame &frame, uavcan::MonotonicT
 	}
 
 	/* Hardware may already offer a buffer whose previous TX event has not
-	 * been consumed. Do not overwrite its completion/cancellation state. */
+	 * been consumed. Do not overwrite its completion/cancellation state.
+	 * Also serialize equal CAN IDs: queue mode breaks equal-priority ties
+	 * by buffer index, not enqueue order. A reused lower index must not let
+	 * a later DroneCAN fragment overtake an earlier fragment of the same ID.
+	 */
 	const uint32_t hardware_index = mcan_get_txfifo_put_index(can_);
 	for (const auto &item : pending_tx_) {
-		if (item.pending && item.hardware_index == hardware_index) {
+		if (item.pending && (item.hardware_index == hardware_index || item.frame.id == frame.id)) {
 			return 0;
 		}
 	}
@@ -537,11 +541,33 @@ uavcan::int16_t CanIface::send(const uavcan::CanFrame &frame, uavcan::MonotonicT
 		tx_buf.data_8[i] = frame.data[i];
 	}
 
-	uint32_t put_index = 0;
-	hpm_stat_t status = mcan_transmit_via_txfifo_nonblocking(can_, &tx_buf, &put_index);
-	if (status != status_success) {
+	/* In queue mode TFQPI can change when hardware finishes an older frame,
+	 * even with CPU interrupts excluded. The SDK FIFO helper reads TFQPI once
+	 * to write Message RAM and again to choose TXBAR. Those reads can select
+	 * different buffers, transmitting an old header/marker from the latter.
+	 * Pin the index checked above for BOTH the RAM write and TXBAR request.
+	 */
+	if (hardware_index >= NumTxMailboxes ||
+	    mcan_is_transmit_request_pending(can_, hardware_index)) {
 		return 0;
 	}
+	const uint32_t size_option = MCAN_TXESC_TBDS_GET(can_->TXESC);
+	const uint32_t payload_size = size_option < 5U ? 8U + 4U * size_option :
+				      32U + (size_option - 5U) * 16U;
+	const uint32_t stride = MCAN_MESSAGE_HEADER_SIZE_IN_BYTES + payload_size;
+	const uint32_t offset = MCAN_TXBC_TBSA_GET(can_->TXBC) << MCAN_TXBC_TBSA_SHIFT;
+	volatile uint32_t *const message = reinterpret_cast<volatile uint32_t *>(
+		mcan_get_ram_base(can_) + offset + stride * hardware_index);
+	uint32_t header[2];
+	memcpy(header, &tx_buf, sizeof(header));
+	message[0] = header[0];
+	message[1] = header[1];
+	for (unsigned i = 0; i < (unsigned(frame.dlc) + 3U) / 4U; i++) {
+		message[2U + i] = tx_buf.data_32[i];
+	}
+	/* Commit the Message RAM writes before the peripheral sees TXBAR. */
+	__asm__ volatile("fence iorw, iorw" ::: "memory");
+	mcan_send_add_request(can_, hardware_index);
 
 	/* Push the slot index into the software FIFO so the TX event FIFO
 	 * handler can map a TX-complete event back to a TxItem. */
@@ -555,7 +581,7 @@ uavcan::int16_t CanIface::send(const uavcan::CanFrame &frame, uavcan::MonotonicT
 	txi.loopback        = (flags & uavcan::CanIOFlagLoopback) != 0;
 	txi.abort_on_error  = (flags & uavcan::CanIOFlagAbortOnError) != 0;
 	txi.index           = slot;
-	txi.hardware_index  = static_cast<uavcan::uint8_t>(put_index);
+	txi.hardware_index  = static_cast<uavcan::uint8_t>(hardware_index);
 	txi.pending         = true;
 	txi.cancel_requested = false;
 
@@ -1190,11 +1216,11 @@ bool CanIface::canAcceptNewTxFrame(const uavcan::CanFrame &frame) const
 	}
 	const uint32_t hardware_index = mcan_get_txfifo_put_index(can_);
 	for (const auto &item : pending_tx_) {
-		if (item.pending && item.hardware_index == hardware_index) {
+		/* Keep the readiness test consistent with send()'s ordering guard. */
+		if (item.pending && (item.hardware_index == hardware_index || item.frame.id == frame.id)) {
 			return false;
 		}
 	}
-	(void)frame;
 	return true;
 }
 

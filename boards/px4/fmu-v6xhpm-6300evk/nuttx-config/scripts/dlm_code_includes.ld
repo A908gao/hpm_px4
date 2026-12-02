@@ -2,6 +2,10 @@
 *hpm_spi_master.o(.rodata .rodata* .srodata* )
 *hpm_spi_drv.o(.rodata .rodata* .srodata* )
 *libarch_hrt.a:*(.rodata .rodata* .srodata* )
+/* Virtual dispatch metadata read by the DShot/motor output hot path. */
+*drivers__dshot.a:*(.rodata._ZTV5DShot)
+*mixer_module.a:*(.rodata._ZTV14FunctionMotors .rodata._ZTV12MixingOutput)
+*drivers_board.a:*(.rodata.timer_io_channels)
 *libuORB.a:*(.rodata .rodata* .srodata* )
 *drivers__device.a:*(.rodata .rodata* .srodata* )
 *drivers_gyroscope.a:*(.rodata .rodata* .srodata* )
@@ -60,7 +64,3 @@
 *modules__land_detector.a:*(.rodata*)
 *conversion.a:*(.rodata*)
 *libarch_spi.a:*(.rodata .rodata* .srodata* )
-
-
-
-

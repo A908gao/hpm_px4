@@ -84,6 +84,7 @@ ADC::~ADC()
 	}
 
 	perf_free(_sample_perf);
+	perf_free(_sample_timeout_perf);
 	px4_arch_adc_uninit(_base_address);
 	close_gpio_devices();
 }
@@ -100,6 +101,15 @@ int ADC::init()
 	// schedule regular updates
 	ScheduleOnInterval(kINTERVAL, kINTERVAL);
 
+	return PX4_OK;
+}
+
+int ADC::print_status()
+{
+	PX4_INFO("base=0x%08" PRIx32 " channels=%u reference=%.3f V fullcount=%" PRIu32,
+		 _base_address, _channel_count, (double)px4_arch_adc_reference_v(), px4_arch_adc_dn_fullcount());
+	perf_print_counter(_sample_perf);
+	perf_print_counter(_sample_timeout_perf);
 	return PX4_OK;
 }
 
@@ -159,6 +169,12 @@ void ADC::update_adc_report(hrt_abstime now)
 	unsigned i;
 
 	for (i = 0; i < max_num; i++) {
+		if (static_cast<uint32_t>(_samples[i].am_data) == UINT32_MAX) {
+			// A failed conversion is not a valid rail/battery measurement.
+			adc.channel_id[i] = -1;
+			continue;
+		}
+
 		adc.channel_id[i] = _samples[i].am_channel;
 		adc.raw_data[i] = _samples[i].am_data;
 	}
@@ -209,6 +225,10 @@ void ADC::update_system_power(hrt_abstime now)
 # endif
 
 	for (unsigned i = 0; i < _channel_count; i++) {
+		if (static_cast<uint32_t>(_samples[i].am_data) == UINT32_MAX) {
+			continue;
+		}
+
 #  if defined(ADC_SCALED_V5_SENSE)
 
 		if (_samples[i].am_channel == ADC_SCALED_V5_SENSE) {
@@ -314,7 +334,13 @@ uint32_t ADC::sample(unsigned channel)
 	uint32_t result = px4_arch_adc_sample(_base_address, channel);
 
 	if (result == UINT32_MAX) {
-		PX4_ERR("sample timeout");
+		perf_count(_sample_timeout_perf);
+		const hrt_abstime now = hrt_absolute_time();
+
+		if (_last_timeout_message == 0 || now - _last_timeout_message >= 1_s) {
+			_last_timeout_message = now;
+			PX4_ERR("sample timeout (channel %u, total=%" PRIu64 ")", channel, perf_event_count(_sample_timeout_perf));
+		}
 	}
 
 	perf_end(_sample_perf);

@@ -256,6 +256,11 @@ else()
 	target_link_libraries(nuttx_xx INTERFACE nuttx_c)
 	target_link_libraries(nuttx_fs INTERFACE nuttx_c)
 
+	# Linker INCLUDE files are not discovered by Ninja's C/C++ dependency scan.
+	# Relink when the board memory layout or function placement rules change.
+	file(GLOB nuttx_linker_scripts CONFIGURE_DEPENDS "${NUTTX_CONFIG_DIR}/scripts/*.ld")
+	set_property(TARGET px4 APPEND PROPERTY LINK_DEPENDS ${nuttx_linker_scripts})
+
 	target_link_libraries(px4 PRIVATE
 
 		-nostartfiles

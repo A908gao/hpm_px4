@@ -2,10 +2,20 @@
 *hpm_spi_master.o(.rodata .rodata* .srodata* )
 *hpm_spi_drv.o(.rodata .rodata* .srodata* )
 *libarch_hrt.a:*(.rodata .rodata* .srodata* )
+/* Virtual dispatch metadata read by the DShot/motor output hot path. */
+*drivers__dshot.a:*(.rodata._ZTV5DShot)
+*mixer_module.a:*(.rodata._ZTV14FunctionMotors .rodata._ZTV12MixingOutput)
+*drivers_board.a:*(.rodata.timer_io_channels)
 *libuORB.a:*(.rodata .rodata* .srodata* )
 *drivers__device.a:*(.rodata .rodata* .srodata* )
 *drivers_gyroscope.a:*(.rodata .rodata* .srodata* )
 *drivers_accelerometer.a:*(.rodata .rodata* .srodata* )
+/* Hot virtual dispatch metadata for SEKORM's ICM42688P driver. */
+*drivers__imu__invensense__icm42688p.a:*(.rodata._ZTV9ICM42688P)
+/* Actual I2C sensor dispatch tables. Keep strings, probe/configuration
+ * constants and the unused SPI-interface tables in Flash. */
+*drivers__magnetometer__memsic__mmc5983ma.a:*(.rodata._ZTV9MMC5983MA .rodata._ZTV13MMC5983MA_I2C)
+*drivers__barometer__ms5611.a:*(.rodata._ZTV6MS5611 .rodata._ZTV10MS5611_I2C)
 *riscv_saveusercontext.o*(.rodata .rodata* .srodata*)
 *riscv_swint.o*(.rodata .rodata* .srodata*)
 *riscv_mtimer.o*(.rodata .rodata* .srodata*)
@@ -35,6 +45,10 @@
 *ControlAllocation.a:*(.rodata*)
 *modules__mag_bias_estimator.a:*(.rodata*)
 *modules__flight_mode_manager.a:*(.rodata*)
+/* Virtual calls from FMM reach task-library vtables, not just the manager's
+ * own table. These small tables/constants are read each setpoint cycle. */
+*FlightTask*.a:*(.rodata._ZTV*FlightTask*)
+*FlightTask.a:*(.rodata.*FlightTask*empty_*)
 *modules__mc_pos_control.a:*(.rodata*)
 *vehicle_air_data.a:*(.rodata.*VehicleAirData3Run*.str*)
 *vehicle_air_data.a:*(.rodata._ZTVN7sensors14VehicleAirDataE)
@@ -44,9 +58,6 @@
 *hysteresis.a:*(.rodata*)
 *hpm_irq.o*(.rodata*)
 *hpm_delay.o*(.rodata*)
-*drivers__imu__invensense__icm20602.a:*(.rodata .rodata* .srodata* )
-*libdrivers__barometer__bmp388.a:*(.rodata*)      /* bmp388/bmp390 气压计 */
-*libdrivers__magnetometer__bosch__bmm350.a:*(.rodata*)  /* bmm350 磁力计 */
 *parameters.a:*(.srodata*)
 *parameters.a:*(.rodata._ZTV10ConstLayer*)
 *parameters.a:*(.rodata._ZTV*)                         /* vtable: param_get 虚派发 DynamicSparseLayer/ConstLayer */
@@ -60,7 +71,3 @@
 *modules__land_detector.a:*(.rodata*)
 *conversion.a:*(.rodata*)
 *libarch_spi.a:*(.rodata .rodata* .srodata* )
-
-
-
-

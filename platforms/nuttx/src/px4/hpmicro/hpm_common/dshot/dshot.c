@@ -38,7 +38,7 @@
 #include <px4_arch/io_timer.h>
 #include <drivers/drv_dshot.h>
 #include <drivers/drv_hrt.h>
-#include <stdio.h>
+#include <string.h>
 #include <nuttx/arch.h>
 #include <nuttx/irq.h>
 #include <nuttx/clock.h>
@@ -113,10 +113,24 @@ uint8_t dshot_get_mot_dma_src_base(PWM_Type *pwm)
 #define DSHOT_TELEMETRY_BITS        21u  /* eRPM frame: 1 start bit + 20 GCR bits */
 #define DSHOT_TELEMETRY_GCR_NIBBLES 4u
 #define DSHOT_BD_OVERSAMPLE_RATIO   6u   /* 6 samples per reply bit */
-#define DSHOT_MAX_START_CANDIDATES  8u   /* frame-start candidates per reply */
+#define DSHOT_MAX_START_CANDIDATES  1u   /* single frame start: no multi-start search */
 #define DSHOT_BD_SAMPLE_WINDOW_US   80u  /* deadtime + reply + margin (default only; dshot_freq_duty_ctx overrides per speed) */
 #define DSHOT_BD_RX_BUF_SIZE        1024u /* one 32-bit GPIO read per sample, max for DShot150 window */
 #define DSHOT_BD_DEADTIME_US        35u  /* 30us direction switch + 5us margin */
+#define DSHOT_BD_TX_TIMEOUT_US      15u
+#define DSHOT_DMA_ABORT_POLL_LIMIT  1000u
+#define DSHOT_BD_ONLINE_TIMEOUT_US  100000u
+
+/* Optional RX frame/error counters and error-rate reporting. */
+#ifndef DSHOT_BD_RX_ERROR_STATS
+#define DSHOT_BD_RX_ERROR_STATS     1
+#endif
+
+/* Store runtime state, DMA buffers and lookup data in DLM. The board linker
+ * layout reserves space; startup clears fast_ram.bss and copies fast_ram.init. */
+#define DSHOT_STATE_STORAGE __attribute__((section(".fast_ram.bss.dshot_state"), aligned(8)))
+#define DSHOT_DMA_STORAGE   __attribute__((section(".fast_ram.bss.dshot_dma"), aligned(8)))
+#define DSHOT_CONST_STORAGE __attribute__((section(".fast_ram.init.dshot"), aligned(8)))
 
 typedef enum {
 	DSHOT_DECODE_OK = 0,
@@ -126,32 +140,17 @@ typedef enum {
 	DSHOT_DECODE_GAP,
 } dshot_decode_result_t;
 
-static const uint8_t s_sub_ch_cmp_start[DSHOT_MAX_CH_PER_TIMER] = {0, 2, 4, 6};
-static const uint8_t s_sub_ch_cmp_trig[DSHOT_MAX_CH_PER_TIMER]  = {9, 10, 11, 12};
+static const uint8_t s_sub_ch_cmp_start[DSHOT_MAX_CH_PER_TIMER] DSHOT_CONST_STORAGE = {0, 2, 4, 6};
+static const uint8_t s_sub_ch_cmp_trig[DSHOT_MAX_CH_PER_TIMER] DSHOT_CONST_STORAGE = {9, 10, 11, 12};
 #define DSHOT_CMP_SHADOW_MATCH  8u
 
 typedef struct {
     uint32_t pwm_freq_KHz;
     uint32_t t0h_ns;
     uint32_t t1h_ns;
-    /* sample window for bdshot capture. The sampler starts together with the
-     * PWM counter in up_dshot_trigger() (deterministic, independent of DMA-ISR
-     * latency), so the window has to hold the full outgoing 16-bit frame plus
-     * the ESC dead-zone plus the 21-bit eRPM reply:
-     *   t_tx   = 16 * (t0h + t1h) / 2
-     *   t_rep  = 21 / (dshot * 5/4)        (GCR @ 5/4 of base bitrate)
-     *   t_gap  = ESC dead-zone: ~34us measured at throttle 0, but the ESC
-     *            aligns telemetry to commutation gaps when the motor spins
-     *            and the observed reply start drifts out to ~75us -- budget
-     *            100us for it.
-     * e.g. DShot150:  t_tx=107us, t_rep=112us -> ~330us window
-     *      DShot300:  t_tx= 53us, t_rep= 56us -> ~220us
-     *      DShot600:  t_tx= 27us, t_rep= 28us -> ~170us (772 samples)
-     *      DShot1200: t_tx= 13us, t_rep= 14us -> ~110us (1000 samples, the
-     *                 1024-entry buffer caps the dead-zone budget here)
-     * During TX the GPIO DI reads the stuck PWM-owned level (constant), which
-     * just extends the leading idle run the frame-start detector looks for.
-     */
+    /* Capture starts in the final TX DMA callback after releasing the pins.
+     * Keep the same conservative dead-zone/reply windows as PWMv2; outgoing
+     * TX pulses must never enter the single-start telemetry decoder. */
     uint32_t sample_window_us;
 } dshot_freq_duty_list;
 
@@ -167,6 +166,8 @@ typedef struct {
 	uint32_t           oe_mask;
 	volatile uint32_t *func_ctl;
 	volatile uint32_t *gpiom_assign;
+	uint32_t output_func_ctl;
+	uint32_t output_pin_select;
 } bdshot_pin_release_t;
 
 static inline void dshot_gpio_split(uint32_t pinset, GPIO_Type **out_gpio, uint8_t *out_port)
@@ -192,6 +193,13 @@ static inline void dshot_gpio_split(uint32_t pinset, GPIO_Type **out_gpio, uint8
 	*out_gpio = gpio_ptr;
 }
 
+#if DSHOT_BD_RX_ERROR_STATS
+typedef struct {
+	uint32_t frames;
+	uint32_t errors;
+} bdshot_rx_stats_t;
+#endif
+
 typedef struct {
 	bool     initialized;
 	uint16_t frame_data;
@@ -201,7 +209,20 @@ typedef struct {
 	bool     erpm_ready;      /* a decode attempt completed this cycle */
 	bool     erpm_valid;      /* the attempt produced a valid eRPM reply */
 	hrt_abstime last_ok_us;   /* last successful reply decode (0 = never), for online detection */
+#if DSHOT_BD_RX_ERROR_STATS
+	bdshot_rx_stats_t rx_stats; /* final decode results since the last status read */
+#endif
 } dshot_channel_t;
+
+/* DMAv1 keeps request selection in CTRL, unlike DMAv2's CHANREQCTRL.
+ * Each motor has its own DMA channel and validated register image. */
+typedef struct {
+	uint32_t src_addr;
+	uint32_t dst_addr;
+	uint32_t transize;
+	uint32_t ctrl;
+	uint32_t intstatus_clr;
+} dshot_tx_dma_t;
 
 typedef struct {
 	PWM_Type       *pwm;
@@ -218,7 +239,9 @@ typedef struct {
 	uint8_t         px4_ch_ofs[DSHOT_MAX_CH_PER_TIMER];
 
 	dma_resource_t       dma_res[DSHOT_MAX_CH_PER_TIMER];
-	dma_channel_config_t dma_cfg[DSHOT_MAX_CH_PER_TIMER];
+	dshot_tx_dma_t       tx_dma[DSHOT_MAX_CH_PER_TIMER];
+	uint16_t             tx_frame_data[DSHOT_MAX_CH_PER_TIMER];
+	uint8_t              tx_buf_valid_mask;
 	uint8_t              dma_alloc_mask;
 	uint32_t             dma_req_mask;
 	bool                 sem_initialized;
@@ -236,8 +259,8 @@ typedef struct {
 	volatile hrt_abstime dir_switch_time;
 	volatile hrt_abstime tx_start_time;      /* set at PWM counter start (Phase 2 crit section) */
 
-	/* deferred decode state: Phase 0 stops the capture and records where it
-	 * landed; the decode runs right after, while the sampler is idle */
+	/* Finish the preceding capture before rearming. Decode its buffer after
+	 * starting the next TX/capture pair in the other buffer. */
 	volatile uint8_t  rx_buf_idx;        /* buffer the in-flight frame captures into */
 	uint8_t         rx_decode_buf;       /* buffer holding the capture awaiting decode */
 	uint32_t        rx_decode_count;     /* valid samples in rx_decode_buf */
@@ -253,7 +276,7 @@ typedef struct {
 	uint32_t        bd_rx_count;             /* samples per frame */
 
 	dma_resource_t       sample_dma;          /* ONE sample DMA shared by all motors on this timer */
-	dma_channel_config_t sample_cfg;
+	bool                 sample_abort_pending;
 
 	/* which GPIO controller + port the timer module's motors live on */
 	GPIO_Type      *rx_gpio;
@@ -271,48 +294,66 @@ typedef struct {
 	uint32_t sample_intstatus_clr;
 } dshot_timer_t;
 
-static dshot_channel_t dshot_channels[DSHOT_MAX_CHANNELS];
+static dshot_channel_t dshot_channels[DSHOT_MAX_CHANNELS] DSHOT_STATE_STORAGE;
 
-/* Must live in .noncacheable.bss (not the legacy .noncacheable section):
- * up_dshot_init() calls dshot_timer_deinit() before its own memset, so on a
- * warm reset (reflash/reboot without power cycle) a retained
- * sem_initialized/dma_sem would make nxsem_destroy() walk stale holder
- * pointers and fault.  .noncacheable.bss is zeroed by the startup code. */
-ATTR_PLACE_AT_NONCACHEABLE_BSS_WITH_ALIGNMENT(8) dshot_timer_t   dshot_timers[MAX_IO_TIMERS];
+/* CPU/ISR state only: DMA never reads or writes this structure. DLM BSS is
+ * cleared by startup before up_dshot_init() calls dshot_timer_deinit(), so
+ * semaphore state cannot retain stale pointers across a warm reset. */
+static dshot_timer_t dshot_timers[MAX_IO_TIMERS] DSHOT_STATE_STORAGE;
 
 static uint32_t s_dma_buf[MAX_IO_TIMERS][DSHOT_MAX_CH_PER_TIMER][DSHOT_BUFFER_SIZE]
-	__attribute__((section(".ahb_sram"), aligned(8)));
+	DSHOT_DMA_STORAGE;
 
+/* CPU accesses DLM directly, without data-cache maintenance. DMA addresses
+ * still go through core_local_mem_to_sys_address(): HPM6300's SDK deliberately
+ * uses identity mapping, while other SoCs may require a system-bus alias. */
 static uint32_t s_rx_sample_buf[MAX_IO_TIMERS][2][DSHOT_BD_RX_BUF_SIZE]
-	__attribute__((section(".ahb_sram"), aligned(8)));
+	DSHOT_DMA_STORAGE;
+
+/* Explicit table placement avoids a compiler-generated switch lookup table
+ * in XIP Flash on the per-nibble decode path. 0xff marks invalid GCR codes. */
+static const uint8_t s_bdshot_gcr_nibbles[32] DSHOT_CONST_STORAGE = {
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0x09, 0x0a, 0x0b, 0xff, 0x0d, 0x0e, 0x0f,
+	0xff, 0xff, 0x02, 0x03, 0xff, 0x05, 0x06, 0x07,
+	0xff, 0x00, 0x08, 0x01, 0xff, 0x04, 0x0c, 0xff,
+};
 
 
 static bool s_bdshot_enabled;
 
 static void dshot_timer_deinit(uint8_t timer_index);
 static int  dshot_timer_init(uint8_t timer_index, unsigned dshot_freq);
+static uint8_t dshot_cancel_transfers(dshot_timer_t *t);
+
+/* Channels 8 and above are reference outputs routed through TRGM, not
+ * entries in the eight-element PWMCFG array. */
+static void dshot_set_output(dshot_timer_t *t, uint8_t sub_ch, bool enable)
+{
+	uint8_t px4_ch = t->px4_ch_ofs[sub_ch];
+	uint8_t output = timer_io_channels[px4_ch].timer_channel;
+
+	if (output < PWM_SOC_PWM_MAX_COUNT) {
+		if (enable) {
+			pwm_enable_output(t->pwm, output);
+		} else {
+			pwm_disable_output(t->pwm, output);
+		}
+
+	} else if (t->trgm != NULL && timer_io_channels[px4_ch].trgm_px != 0xFFu) {
+		uint32_t mask = 1u << timer_io_channels[px4_ch].trgm_px;
+
+		if (enable) {
+			trgm_enable_io_output(t->trgm, mask);
+		} else {
+			trgm_disable_io_output(t->trgm, mask);
+		}
+	}
+}
 
 static uint8_t nibbles_from_mapped(uint8_t mapped)
 {
-	switch (mapped) {
-	case 0x19: return 0x00;
-	case 0x1B: return 0x01;
-	case 0x12: return 0x02;
-	case 0x13: return 0x03;
-	case 0x1D: return 0x04;
-	case 0x15: return 0x05;
-	case 0x16: return 0x06;
-	case 0x17: return 0x07;
-	case 0x1A: return 0x08;
-	case 0x09: return 0x09;
-	case 0x0A: return 0x0A;
-	case 0x0B: return 0x0B;
-	case 0x1E: return 0x0C;
-	case 0x0D: return 0x0D;
-	case 0x0E: return 0x0E;
-	case 0x0F: return 0x0F;
-	default:   return 0xFF;
-	}
+	return mapped < sizeof(s_bdshot_gcr_nibbles) ? s_bdshot_gcr_nibbles[mapped] : 0xffu;
 }
 
 static uint32_t bdshot_gcr_to_period(uint32_t v, bool *gcr_valid)
@@ -411,7 +452,9 @@ static uint32_t decode_telemetry_packet(const uint32_t *edge_time,
 		return 0;
 	}
 
-	uint64_t value = 0;
+	/* Every append below is capped at 21 bits, so a 32-bit accumulator is
+	 * sufficient even when the final GPIO run extends into trailing idle. */
+	uint32_t value = 0;
 	uint32_t shifted = 0;
 	uint32_t prev = edge_time[0];
 	uint8_t  cur = 1;
@@ -436,9 +479,7 @@ static uint32_t decode_telemetry_packet(const uint32_t *edge_time,
 		if (shifted + bits > DSHOT_TELEMETRY_BITS) {
 			uint32_t need = DSHOT_TELEMETRY_BITS - shifted;
 
-			for (uint32_t b = 0; b < need; b++) {
-				value = (value << 1) | cur;
-			}
+			value = (value << need) | (cur ? ((1u << need) - 1u) : 0u);
 
 			shifted = DSHOT_TELEMETRY_BITS;
 			break;
@@ -465,28 +506,36 @@ static uint32_t decode_telemetry_packet(const uint32_t *edge_time,
 			continue;
 		}
 
-		for (uint32_t b = 0; b < bits; b++) {
-			value = (value << 1) | cur;
-		}
+		value = (value << bits) | (cur ? ((1u << bits) - 1u) : 0u);
 
 		shifted += bits;
 		cur ^= 1;
 		prev = edge_time[i];
 	}
 
-	/* Do not reject a valid frame because the idle line after it glitched:
-	 * once GCR+CRC validate, only the 21-bit reply window matters. */
+	/* ArduPilot parity: at most two trailing bits may have no closing edge.
+	 * A longer missing tail means the frame is incomplete; padding it would
+	 * fabricate GCR data and only invite a 4-bit CRC collision. */
+	if (shifted < DSHOT_TELEMETRY_BITS) {
+		uint32_t tail = DSHOT_TELEMETRY_BITS - shifted;
 
-	/* The final run has no closing edge: it carries the last bit(s) and the
-	 * idle level, so extend it with the current level until we have 21 bits. */
-	while (shifted < DSHOT_TELEMETRY_BITS) {
-		value = (value << 1) | cur;
-		shifted++;
+		if (tail > 2u) {
+			if (fail_reason) {
+				*fail_reason = DSHOT_DECODE_SHORT;
+			}
+
+			return 0;
+		}
+
+		/* Extend the final run with its own level: no new edge, which is
+		 * the electrical equivalent of ArduPilot shifting zeros into its
+		 * edge-coded GCR word. */
+		value = (value << tail) | (cur ? ((1u << tail) - 1u) : 0u);
 	}
 
 	/* Only the window aligned with the frame start is valid. If a run crossed
 	 * the frame boundary, keep its first 21 bits and ignore the idle tail. */
-	uint32_t v = (uint32_t)((value >> (shifted - DSHOT_TELEMETRY_BITS)) & 0x1FFFFFu);
+	uint32_t v = value & 0x1FFFFFu;
 	bool gcr_ok = false;
 	uint32_t period = bdshot_gcr_to_period(v, &gcr_ok);
 
@@ -512,135 +561,189 @@ typedef struct {
 	uint32_t edges[64];
 } bdshot_extracted_t;
 
-static void bdshot_extract_all(dshot_timer_t *t, const uint32_t *samples, uint32_t count,
-			       bdshot_extracted_t out[])
+static bool bdshot_extract_all(dshot_timer_t *t, const uint32_t *samples, uint32_t count,
+			       bool limit_scan, bdshot_extracted_t out[])
 {
 	typedef struct {
 		uint32_t mask;
 		uint32_t cand_idx;
 		uint32_t run;
-		uint32_t low_run, low_start;
 		bool     record_edges;
 		uint8_t  lvl;
-		uint8_t  cand_lvl;
-		uint8_t  cand_age;
-		uint8_t  cand_pending;
+		bool     pending_edge;
+		uint32_t raw_start;
+		uint8_t raw_lvl;
 	} ch_state_t;
 
 	ch_state_t ch[DSHOT_MAX_CH_PER_TIMER];
+	const uint8_t num_sub_ch = t->num_sub_ch;
+	const uint32_t initial_sample = samples[0];
+	const uint32_t first_sample = count > 1u ? samples[1] : 0u;
+	/* ArduPilot-style start qualification: one high sample before the falling
+	 * edge is enough to mark idle. The old 9-bit idle requirement (~54 samples
+	 * at DShot600) dropped frames whenever idle jitter broke the run. The
+	 * 4-sample low-run filter below still rejects single-sample glitches. */
+	const uint32_t min_high = 1u;
+	const uint32_t window = ((DSHOT_TELEMETRY_BITS + 2u) * t->bd_samples_per_bit_q8 + 255u) >> 8;
+	uint32_t pin_mask = 0;
+	uint32_t missing_starts = (1u << num_sub_ch) - 1u;
+	uint32_t latest_start = 0;
+	bool truncated = false;
 
-	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+	for (uint8_t sc = 0; sc < num_sub_ch; sc++) {
 		ch[sc].mask         = (uint32_t)1u << t->rx_pin_bit[sc];
-		ch[sc].lvl          = (samples[0] & ch[sc].mask) ? 1u : 0u;
+		pin_mask          |= ch[sc].mask;
+		ch[sc].lvl          = (initial_sample & ch[sc].mask) ? 1u : 0u;
 		ch[sc].cand_idx     = 0;
-		ch[sc].cand_lvl     = 0;
-		ch[sc].cand_age     = 0;
-		ch[sc].cand_pending = 0;
+		ch[sc].pending_edge = false;
 		ch[sc].run          = 0;
 		ch[sc].record_edges = false;
-		ch[sc].low_run      = 0;
-		ch[sc].low_start    = 0;
+		/* Sample 0 initializes only the level, not idle qualification. */
+		ch[sc].raw_start    = 1u;
+		ch[sc].raw_lvl      = (first_sample & ch[sc].mask) ? 1u : 0u;
 		out[sc].start_count = 0;
 		out[sc].edge_cnt    = 0;
 	}
 
-	/* A GCR data run is at most 8 bits (including code boundaries). Even if
-	 * the TX phase itself is not seen as a continuous high level, the ESC
-	 * dead-zone after the direction switch is ~30us, i.e. >=9 bit periods at
-	 * DShot300. Requiring 9 bits rejects data runs as frame-start candidates
-	 * without depending on the TX phase being high. */
-	uint32_t min_high = 9u * t->bd_samples_per_bit;
+	/* Read the GPIO port once per sample, carrying the first changed word
+	 * into the next span. Unrelated GPIO bits do not split a span. Each
+	 * filter runs only when its own lane changes, or at the final flush. */
+	uint32_t next_sample = first_sample & pin_mask;
 
-	for (uint32_t i = 1; i < count; i++) {
-		uint32_t w = samples[i];
+	for (uint32_t i = 1; i <= count;) {
+		const bool flush = i == count;
+		uint32_t w = next_sample;
+		uint32_t end = i;
 
-		for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+		if (!flush) {
+			end = i + 1u;
+
+			while (end < count) {
+				next_sample = samples[end] & pin_mask;
+
+				if (next_sample != w) {
+					break;
+				}
+
+				end++;
+			}
+		}
+
+		for (uint8_t sc = 0; sc < num_sub_ch; sc++) {
 			ch_state_t *c = &ch[sc];
 			uint8_t b = (w & c->mask) ? 1u : 0u;
 
+			if (!flush && b == c->raw_lvl) {
+				continue;
+			}
+
+			const uint32_t start = c->raw_start;
+			const uint32_t span = i - start;
+			uint8_t next_lvl = b;
+			b = c->raw_lvl;
+			c->raw_start = i;
+			c->raw_lvl = next_lvl;
+
+			if (span == 0u) {
+				continue;
+			}
+
+			const uint32_t high_before = c->run;
+			const bool record_before = c->record_edges;
+
 			if (b) {
-				c->run++;
-				c->low_run = 0;
+				c->run += span;
 
 				if (c->run >= min_high) {
 					c->record_edges = true;
 				}
 
-			} else {
-				/* Match the 4-sample edge filter below: a low pulse
-				 * shorter than that is a glitch and must not end the
-				 * high run (otherwise a candidate points at a glitch
-				 * that has no corresponding edge). */
-				if (c->low_run < 4u) {
-					if (c->low_run == 0u) {
-						c->low_start = i;
-					}
+			} else if (span >= 4u) {
+				/* Complete raw runs alternate levels. A short low glitch
+				 * leaves the accumulated high run intact. */
+				if (c->run >= min_high && out[sc].start_count < DSHOT_MAX_START_CANDIDATES) {
+					out[sc].starts[out[sc].start_count++] = start;
 
-					c->low_run++;
+					if (limit_scan && out[sc].start_count == 1u) {
+						missing_starts &= ~(1u << sc);
 
-					if (c->low_run == 4u) {
-						/* Ends of long high runs are start candidates. */
-						if (c->run >= min_high
-						    && out[sc].start_count < DSHOT_MAX_START_CANDIDATES) {
-							out[sc].starts[out[sc].start_count++] = c->low_start;
+						if (start > latest_start) {
+							latest_start = start;
 						}
 
-						c->run = 0;
+						if (missing_starts == 0u) {
+							uint32_t scan_end = latest_start + window;
+
+							/* All raw_start values are <= i. Keep the
+							 * final boundary ahead of them for a safe flush. */
+							if (scan_end > i && scan_end < count) {
+								count = scan_end;
+								truncated = true;
+
+								if (end > count) {
+									end = count;
+								}
+							}
+
+							limit_scan = false;
+						}
 					}
 				}
+
+				c->run = 0;
 			}
 
-			if (c->cand_pending) {
-				if (b == c->cand_lvl) {
-					if (++c->cand_age >= 3u) {
-						if (c->record_edges
-						    && out[sc].edge_cnt < (uint16_t)(sizeof(out[sc].edges) / sizeof(out[sc].edges[0]))) {
-							out[sc].edges[out[sc].edge_cnt++] = c->cand_idx;
-						}
+			/* The previous raw run has the opposite level, so any unconfirmed
+			 * edge from it is cancelled. Each complete run needs just one
+			 * four-sample test, with no per-sample candidate age/state. */
+			c->pending_edge = false;
 
-						c->lvl = c->cand_lvl;
-						c->cand_pending = 0;
+			if (b != c->lvl) {
+				if (span >= 4u) {
+					/* Qualify at sample four, not at the end of a long run. */
+					bool record_at_confirm = record_before || (b && high_before + 4u >= min_high);
+
+					if (record_at_confirm
+					    && out[sc].edge_cnt < (uint16_t)(sizeof(out[sc].edges) / sizeof(out[sc].edges[0]))) {
+						out[sc].edges[out[sc].edge_cnt++] = start;
 					}
+
+					c->lvl = b;
 
 				} else {
-					c->cand_pending = 0;
+					c->cand_idx = start;
+					c->pending_edge = true;
 				}
 			}
-
-			if (!c->cand_pending && b != c->lvl) {
-				c->cand_idx     = i;
-				c->cand_lvl     = b;
-				c->cand_age     = 0;
-				c->cand_pending = 1;
-			}
 		}
+
+		if (flush) {
+			break;
+		}
+
+		i = end;
 	}
 
-	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+	for (uint8_t sc = 0; sc < num_sub_ch; sc++) {
 		ch_state_t *c = &ch[sc];
 
 		/* A run that reaches the end of the capture was never terminated and
 		 * is not a frame-start candidate (it is the trailing idle). */
-		if (c->record_edges && c->cand_pending
+		if (c->record_edges && c->pending_edge
 		    && out[sc].edge_cnt < (uint16_t)(sizeof(out[sc].edges) / sizeof(out[sc].edges[0]))) {
 			out[sc].edges[out[sc].edge_cnt++] = c->cand_idx;
 		}
 	}
+
+	return truncated;
 }
 
 
 static uint32_t decode_candidate_start(dshot_timer_t *t,
 				       const uint32_t *edges, uint16_t edge_cnt,
 				       uint32_t start, uint32_t sample_count,
-				       hrt_abstime retry_deadline,
-				       uint8_t *fail_reason,
-				       bool *start_reject, bool *short_reject,
-				       bool *width_reject)
+				       uint8_t *fail_reason)
 {
-	*start_reject = false;
-	*short_reject = false;
-	*width_reject = false;
-
 	uint16_t kept = 0;
 
 	while (kept < edge_cnt && edges[kept] < start) {
@@ -648,12 +751,10 @@ static uint32_t decode_candidate_start(dshot_timer_t *t,
 	}
 
 	if (kept >= edge_cnt || edges[kept] != start) {
-		*start_reject = true;
 		return 0;
 	}
 
 	if (edge_cnt - kept < 3 || sample_count - (start - 1u) < 4u) {
-		*short_reject = true;
 		return 0;
 	}
 
@@ -665,43 +766,31 @@ static uint32_t decode_candidate_start(dshot_timer_t *t,
 
 	if ((uint64_t)start_low * 12u * 256u
 	    < (uint64_t)t->bd_samples_per_bit_q8 * 9u) {
-		*width_reject = true;
 		return 0;
 	}
 
 	const uint32_t *e = edges + kept;
 	uint16_t ec = (uint16_t)(edge_cnt - kept);
 
-	uint32_t period = decode_telemetry_packet(e, ec, t->bd_samples_per_bit_q8,
-						  sample_count, fail_reason);
-
-	/* Only retry with a slightly different bit timebase. Moving the edge
-	 * start would allow a CRC failure to become a false positive. */
-	if (period == 0u && hrt_absolute_time() < retry_deadline) {
-		uint32_t sppb_up   = t->bd_samples_per_bit_q8 + (t->bd_samples_per_bit_q8 >> 8);
-		uint32_t sppb_down = t->bd_samples_per_bit_q8 - (t->bd_samples_per_bit_q8 >> 8);
-		period = decode_telemetry_packet(e, ec, sppb_up,
-						 sample_count, fail_reason);
-
-		if (period == 0u && hrt_absolute_time() < retry_deadline) {
-			period = decode_telemetry_packet(e, ec, sppb_down,
-							 sample_count, fail_reason);
-		}
-	}
-
-	return period;
+	/* One start, one timebase, one decode. No ±1/256 retry: a 4-bit CRC is
+	 * too weak to select among timebase-shifted windows, so re-decoding a
+	 * failed frame could only fabricate a false eRPM. */
+	return decode_telemetry_packet(e, ec, t->bd_samples_per_bit_q8,
+				       sample_count, fail_reason);
 }
 
 static void bdshot_decode_oversample(dshot_timer_t *t, const uint32_t *samples,
 				     uint32_t sample_count)
 {
 	bdshot_extracted_t ext[DSHOT_MAX_CH_PER_TIMER];
+	const uint8_t num_sub_ch = t->num_sub_ch;
+	hrt_abstime valid_frame_time = 0;
 
 	if (sample_count >= 4) {
-		bdshot_extract_all(t, samples, sample_count, ext);
+		bdshot_extract_all(t, samples, sample_count, true, ext);
 	}
 
-	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+	for (uint8_t sc = 0; sc < num_sub_ch; sc++) {
 		uint8_t px4_ch = t->px4_ch_ofs[sc];
 		dshot_channels[px4_ch].erpm_valid = false;
 
@@ -711,56 +800,16 @@ static void bdshot_decode_oversample(dshot_timer_t *t, const uint32_t *samples,
 			continue;
 		}
 
-		const uint32_t *edges = ext[sc].edges;
-		uint16_t edge_cnt = ext[sc].edge_cnt;
-		uint8_t start_count = ext[sc].start_count;
-
-		if (start_count == 0u) {
-			dshot_channels[px4_ch].erpm = 0;
-			dshot_channels[px4_ch].erpm_ready = true;
-			continue;
-		}
-
-		hrt_abstime retry_deadline = hrt_absolute_time() + 120u;
-
 		uint32_t period = 0;
-		bool fallback_used = false;
 
-		for (uint8_t ci = 0; ci < start_count; ci++) {
-			uint32_t cand = ext[sc].starts[ci];
-
-			bool start_reject = false;
-			bool short_reject = false;
-			bool width_reject = false;
-			uint8_t reason = DSHOT_DECODE_OK;
-			uint32_t got = decode_candidate_start(t, edges, edge_cnt, cand,
-							      sample_count, retry_deadline,
-							      &reason,
-							      &start_reject, &short_reject,
-							      &width_reject);
-
-			if (got != 0u) {
-				period = got;
-				break;
-			}
-
-			if (start_reject || short_reject || width_reject) {
-				/* No committed edge at this start, too little capture
-				 * left or a sub-bit start pulse: try the next candidate. */
-				continue;
-			}
-
-			/* GAP means this candidate ended a high run that cannot be
-			 * part of a GCR frame (a pre-frame glitch). The real start is
-			 * the next candidate; try it. For any other decode failure, do
-			 * not scan further: that would risk accepting a post-frame
-			 * glitch as a new frame. */
-			if (reason != DSHOT_DECODE_GAP || fallback_used) {
-				break;
-			}
-
-			fallback_used = true;
+		/* One frame start, one decode, no rescan. Scanning later start
+		 * candidates or retrying a shifted timebase lets a 4-bit CRC
+		 * collision fabricate a false eRPM; a failed frame is dropped. */
+		if (ext[sc].start_count > 0u) {
+			period = decode_candidate_start(t, ext[sc].edges, ext[sc].edge_cnt,
+							ext[sc].starts[0], sample_count, NULL);
 		}
+
 		if (period == 0) {
 			dshot_channels[px4_ch].erpm = 0;
 
@@ -774,12 +823,30 @@ static void bdshot_decode_oversample(dshot_timer_t *t, const uint32_t *samples,
 				dshot_channels[px4_ch].erpm = (int32_t)((1000000 * 60 / 100 + period / 2) / period);
 			}
 
-			dshot_channels[px4_ch].last_ok_us = hrt_absolute_time();
+			if (valid_frame_time == 0u) {
+				valid_frame_time = hrt_absolute_time();
+			}
+
+			dshot_channels[px4_ch].last_ok_us = valid_frame_time;
 		}
 
 		dshot_channels[px4_ch].erpm_ready = true;
 	}
 
+#if DSHOT_BD_RX_ERROR_STATS
+	/* Count each lane's final result once per capture. One critical section
+	 * per capture keeps status snapshot/reset atomic for all lanes without
+	 * entering/leaving a critical section for every motor. */
+	irqstate_t flags = px4_enter_critical_section();
+
+	for (uint8_t sc = 0; sc < num_sub_ch; sc++) {
+		dshot_channel_t *channel = &dshot_channels[t->px4_ch_ofs[sc]];
+		channel->rx_stats.frames++;
+		channel->rx_stats.errors += !channel->erpm_valid;
+	}
+
+	px4_leave_critical_section(flags);
+#endif
 }
 
 static int setup_dshot_oversample_rx(uint8_t timer_index, unsigned dshot_freq, uint32_t sample_window_us)
@@ -819,14 +886,6 @@ static int setup_dshot_oversample_rx(uint8_t timer_index, unsigned dshot_freq, u
 
 		t->rx_pin_bit[sc] = (uint8_t)((timer_io_channels[px4_ch].gpio_out & GPIO_PIN_MASK) >> GPIO_PIN_SHIFT);
 
-#ifdef IOC_PAD_PAD_CTL_HYS_SET
-		/* enable input hysteresis on the pad: the bdshot reply edges can sit
-		 * near the input threshold and bubble; HYS keeps the sampled bit
-		 * stream clean for the 3-sample glitch filter (not all IOC IP
-		 * versions have a HYS field, e.g. HPM6700 does not) */
-		HPM_IOC->PAD[port * 32u + t->rx_pin_bit[sc]].PAD_CTL |= IOC_PAD_PAD_CTL_HYS_SET(1u);
-#endif
-
 		bdshot_pin_release_t *r = &t->release[sc];
 		uint8_t pin = t->rx_pin_bit[sc];
 
@@ -834,6 +893,21 @@ static int setup_dshot_oversample_rx(uint8_t timer_index, unsigned dshot_freq, u
 		r->oe_mask      = 1u << pin;
 		r->func_ctl     = &HPM_IOC->PAD[port * 32u + pin].FUNC_CTL;
 		r->gpiom_assign = &HPM_GPIOM->ASSIGN[port].PIN[pin];
+
+		/* Establish the output/pad state once, including RX hysteresis on
+		 * supported IOC versions. Only mux fields change on each frame. */
+		uint32_t gpio_out = timer_io_channels[px4_ch].gpio_out;
+#ifdef IOC_PAD_PAD_CTL_HYS_SET
+		gpio_out |= GPIO_SMT;
+#endif
+
+		if (px4_arch_configgpio(gpio_out) < 0) {
+			PX4_ERR("DShot: timer %u motor %u: output GPIO setup failed", timer_index, px4_ch);
+			return -1;
+		}
+
+		r->output_func_ctl = *r->func_ctl;
+		r->output_pin_select = *r->gpiom_assign & GPIOM_ASSIGN_PIN_SELECT_MASK;
 	}
 
 	t->rx_gpio = ref_gpio;
@@ -890,41 +964,39 @@ static int setup_dshot_oversample_rx(uint8_t timer_index, unsigned dshot_freq, u
 	DMA_Type *base = t->sample_dma.base;
 	uint8_t   ch   = t->sample_dma.channel;
 
-	dma_default_channel_config(base, &t->sample_cfg);
-	t->sample_cfg.priority       = DMA_CHANNEL_PRIORITY_HIGH;
-	t->sample_cfg.src_addr       = core_local_mem_to_sys_address(
+	dma_channel_config_t sample_cfg = {0};
+	dma_channel_config_t *cfg = &sample_cfg;
+	dma_default_channel_config(base, cfg);
+	cfg->priority       = DMA_CHANNEL_PRIORITY_HIGH;
+	cfg->src_addr       = core_local_mem_to_sys_address(
 					      0, (uint32_t)&t->rx_gpio->DI[t->rx_port].VALUE);
-	t->sample_cfg.src_width      = DMA_TRANSFER_WIDTH_WORD;
-	t->sample_cfg.src_mode       = DMA_HANDSHAKE_MODE_HANDSHAKE;
-	t->sample_cfg.src_addr_ctrl  = DMA_ADDRESS_CONTROL_FIXED;
-	t->sample_cfg.src_burst_size = DMA_NUM_TRANSFER_PER_BURST_1T;
-	t->sample_cfg.dst_addr       = core_local_mem_to_sys_address(
+	cfg->src_width      = DMA_TRANSFER_WIDTH_WORD;
+	cfg->src_mode       = DMA_HANDSHAKE_MODE_HANDSHAKE;
+	cfg->src_addr_ctrl  = DMA_ADDRESS_CONTROL_FIXED;
+	cfg->src_burst_size = DMA_NUM_TRANSFER_PER_BURST_1T;
+	cfg->dst_addr       = core_local_mem_to_sys_address(
 					      0, (uint32_t)&s_rx_sample_buf[timer_index][0][0]);
-	t->sample_cfg.dst_width      = DMA_TRANSFER_WIDTH_WORD;
-	t->sample_cfg.dst_addr_ctrl  = DMA_ADDRESS_CONTROL_INCREMENT;
-	t->sample_cfg.dst_mode       = DMA_HANDSHAKE_MODE_NORMAL;
-	t->sample_cfg.linked_ptr     = 0;
-	t->sample_cfg.size_in_byte   = t->bd_rx_count * sizeof(uint32_t);
-	t->sample_cfg.interrupt_mask = DMA_INTERRUPT_MASK_TERMINAL_COUNT;
+	cfg->dst_width      = DMA_TRANSFER_WIDTH_WORD;
+	cfg->dst_addr_ctrl  = DMA_ADDRESS_CONTROL_INCREMENT;
+	cfg->dst_mode       = DMA_HANDSHAKE_MODE_NORMAL;
+	cfg->linked_ptr     = 0;
+	cfg->size_in_byte   = t->bd_rx_count * sizeof(uint32_t);
+	/* RX completion, abort and error are polled, without callbacks. */
+	cfg->interrupt_mask = DMA_INTERRUPT_MASK_ALL;
 
-	dma_channel_config_t *cfg = &t->sample_cfg;
-	t->sample_src_addr      = cfg->src_addr;
-	t->sample_dst_addr      = cfg->dst_addr;
-	t->sample_transize      = cfg->size_in_byte >> cfg->src_width;
+	/* Validate once, initialize LLPOINTER/high words, and cache the SDK's
+	 * DMAv1 control image. Capture completion interrupts stay masked. */
+	if (status_success != dma_setup_channel(base, ch, cfg, false)) {
+		PX4_ERR("DShot: timer %u: sample DMA setup failed", timer_index);
+		return -1;
+	}
+
+	t->sample_src_addr      = base->CHCTRL[ch].SRCADDR;
+	t->sample_dst_addr      = base->CHCTRL[ch].DSTADDR;
+	t->sample_transize      = base->CHCTRL[ch].TRANSIZE;
 	t->sample_intstatus_clr = (DMA_INTSTATUS_TC_SET(1) | DMA_INTSTATUS_ABORT_SET(1)
 				   | DMA_INTSTATUS_ERROR_SET(1)) << ch;
-	t->sample_ctrl          = DMA_CHCTRL_CTRL_PRIORITY_SET(cfg->priority)
-				   | DMA_CHCTRL_CTRL_SRCBURSTSIZE_SET(cfg->src_burst_size)
-				   | DMA_CHCTRL_CTRL_SRCWIDTH_SET(cfg->src_width)
-				   | DMA_CHCTRL_CTRL_DSTWIDTH_SET(cfg->dst_width)
-				   | DMA_CHCTRL_CTRL_SRCMODE_SET(cfg->src_mode)
-				   | DMA_CHCTRL_CTRL_DSTMODE_SET(cfg->dst_mode)
-				   | DMA_CHCTRL_CTRL_SRCADDRCTRL_SET(cfg->src_addr_ctrl)
-				   | DMA_CHCTRL_CTRL_DSTADDRCTRL_SET(cfg->dst_addr_ctrl)
-				   | DMA_CHCTRL_CTRL_SRCREQSEL_SET(ch)
-				   | DMA_CHCTRL_CTRL_DSTREQSEL_SET(ch)
-				   | cfg->interrupt_mask
-				   | DMA_CHCTRL_CTRL_ENABLE_MASK;
+	t->sample_ctrl          = base->CHCTRL[ch].CTRL | DMA_CHCTRL_CTRL_ENABLE_MASK;
 
 	t->bdshot_enabled = true;
 	t->rx_active      = false;
@@ -943,10 +1015,76 @@ static void bdshot_arm_sample_dma(dshot_timer_t *t)
 	base->CHCTRL[ch].DSTADDR  = t->sample_dst_addr
 				    + (uint32_t)t->rx_buf_idx * (DSHOT_BD_RX_BUF_SIZE * sizeof(uint32_t));
 	base->CHCTRL[ch].TRANSIZE = t->sample_transize;
+	base->CHCTRL[ch].LLPOINTER = 0;
+#if DMA_SUPPORT_64BIT_ADDR
+	base->CHCTRL[ch].SRCADDRH = 0;
+	base->CHCTRL[ch].DSTADDRH = 0;
+	base->CHCTRL[ch].LLPOINTERH = 0;
+#endif
 	base->INTSTATUS           = t->sample_intstatus_clr;
+	fencerw();
 	base->CHCTRL[ch].CTRL     = t->sample_ctrl;
+	t->sample_abort_pending = false;
 
 	px4_leave_critical_section(flags);
+}
+
+static void dshot_arm_tx_dma(dshot_timer_t *t, uint8_t sub_ch)
+{
+	dma_resource_t *res = &t->dma_res[sub_ch];
+	const dshot_tx_dma_t *image = &t->tx_dma[sub_ch];
+	DMA_Type *base = res->base;
+	uint8_t ch = res->channel;
+
+	/* PWM requests and the counter are stopped by the caller. DMAv1's
+	 * request selection is part of the cached CTRL word, not a separate
+	 * CHANREQCTRL register. All buffer/peripheral addresses are 32-bit. */
+	base->CHCTRL[ch].SRCADDR = image->src_addr;
+	base->CHCTRL[ch].DSTADDR = image->dst_addr;
+	base->CHCTRL[ch].TRANSIZE = image->transize;
+	base->CHCTRL[ch].LLPOINTER = 0;
+#if DMA_SUPPORT_64BIT_ADDR
+	base->CHCTRL[ch].SRCADDRH = 0;
+	base->CHCTRL[ch].DSTADDRH = 0;
+	base->CHCTRL[ch].LLPOINTERH = 0;
+#endif
+	base->INTSTATUS = image->intstatus_clr;
+	fencerw();
+	base->CHCTRL[ch].CTRL = image->ctrl;
+}
+
+static void dshot_abort_enabled_dma(DMA_Type *base, uint8_t channel)
+{
+	/* CHABORT is write-only. The SDK helper uses |=, which reads an
+	 * undefined value and can abort unrelated channels. The hardware also
+	 * requires that abort bits are written only for enabled channels. */
+	uint32_t mask = (1u << channel) & base->CHEN;
+
+	if (mask != 0u) {
+		base->CHABORT = DMA_CHABORT_CHABORT_SET(mask);
+		fencerw();
+	}
+}
+
+/* Cancellation only: leave request clocks available until abort settles.
+ * Bound the wait and fall back to the SDK channel-disable operation. */
+static void dshot_stop_dma(DMA_Type *base, uint8_t channel, bool abort_pending)
+{
+	if (dma_channel_is_enable(base, channel)) {
+		if (!abort_pending) {
+			dshot_abort_enabled_dma(base, channel);
+		}
+
+		for (unsigned retry = 0; retry < DSHOT_DMA_ABORT_POLL_LIMIT; retry++) {
+			if (!dma_channel_is_enable(base, channel)) {
+				break;
+			}
+		}
+	}
+
+	dma_disable_channel(base, channel);
+	fencerw();
+	dma_clear_transfer_status(base, channel);
 }
 
 static void bdshot_switch_to_input(dshot_timer_t *t)
@@ -976,23 +1114,70 @@ static void bdshot_switch_to_input(dshot_timer_t *t)
 
 static void bdshot_restore_outputs(dshot_timer_t *t)
 {
-	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
-		uint8_t px4_ch = t->px4_ch_ofs[sc];
-		uint32_t gpio_out = timer_io_channels[px4_ch].gpio_out;
+	irqstate_t flags = px4_enter_critical_section();
 
-#ifdef IOC_PAD_PAD_CTL_HYS_SET
-		/* hpm_config_gpio() rewrites PAD_CTL. Preserve the RX hysteresis
-		 * enabled at setup when restoring the PWM function for the next TX. */
-		gpio_out |= GPIO_SMT;
-#endif
-		px4_arch_configgpio(gpio_out);
+	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+		const bdshot_pin_release_t *r = &t->release[sc];
+		*r->gpiom_assign = (*r->gpiom_assign & ~GPIOM_ASSIGN_PIN_SELECT_MASK)
+				   | r->output_pin_select;
+		*r->func_ctl = r->output_func_ctl;
 	}
+
+	px4_leave_critical_section(flags);
 }
 
-static void bdshot_finish_capture_and_restore(dshot_timer_t *t)
+/* Unlike PWMv2, all per-lane TX channels must finish before the frame can
+ * release its buffers. An early trigger never overwrites an in-flight TX. */
+static bool bdshot_prepare_async_frame(dshot_timer_t *t)
+{
+	irqstate_t flags = px4_enter_critical_section();
+
+	if (t->active_sub_mask != 0u) {
+		uint32_t frame_tx_us = (DSHOT_BUFFER_SIZE * 1000000u) / t->dshot_freq;
+
+		if (hrt_absolute_time() - t->tx_start_time < frame_tx_us + DSHOT_BD_TX_TIMEOUT_US) {
+			px4_leave_critical_section(flags);
+			return false;
+		}
+
+		/* Mute outputs while draining DMA, then restore only lanes that
+		 * were enabled before recovery, as in the PWMv2 timeout path. */
+		uint8_t output_mask = dshot_cancel_transfers(t);
+		bdshot_restore_outputs(t);
+
+		for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+			if (output_mask & (1u << sc)) {
+				dshot_set_output(t, sc, true);
+			}
+		}
+
+		px4_leave_critical_section(flags);
+		return false;
+	}
+
+	bool rx_active = t->rx_active;
+	px4_leave_critical_section(flags);
+
+	if (!rx_active) {
+		for (uint8_t sc = 0; sc < DSHOT_MAX_CH_PER_TIMER; sc++) {
+			if ((t->dma_alloc_mask & (1u << sc))
+			    && dma_channel_is_enable(t->dma_res[sc].base, t->dma_res[sc].channel)) {
+				return false;
+			}
+		}
+
+		if (dma_channel_is_enable(t->sample_dma.base, t->sample_dma.channel)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+static bool bdshot_finish_capture_and_restore(dshot_timer_t *t)
 {
 	if (!t->rx_active) {
-		return;
+		return true;
 	}
 
 	uint32_t frame_us = (DSHOT_TELEMETRY_BITS * 1000000) / (t->dshot_freq * 5u / 4u);
@@ -1005,18 +1190,25 @@ static void bdshot_finish_capture_and_restore(dshot_timer_t *t)
 	px4_leave_critical_section(read_flags);
 
 	if ((hrt_absolute_time() - dir_switch_time) < deadtime) {
-		gptmr_stop_counter(t->sample_gptmr, t->sample_gptmr_ch);
-		dma_abort_channel(t->sample_dma.base, 1u << t->sample_dma.channel);
+		return false;
+	}
 
-		bdshot_restore_outputs(t);
+	/* A normally completed capture needs no abort. In particular, never
+	 * issue CHABORT for the already-disabled channel: that violates the
+	 * DMAv1 register contract. For a partial capture issue it only once,
+	 * leaving the request clock running until the abort has settled. */
+	if (dma_channel_is_enable(t->sample_dma.base, t->sample_dma.channel)
+	    && !t->sample_abort_pending) {
+		dshot_abort_enabled_dma(t->sample_dma.base, t->sample_dma.channel);
+		t->sample_abort_pending = true;
+	}
 
-		t->rx_decode_pending = false;
-		t->rx_active = false;
-		return;
+	if (dma_channel_is_enable(t->sample_dma.base, t->sample_dma.channel)) {
+		return false;
 	}
 
 	gptmr_stop_counter(t->sample_gptmr, t->sample_gptmr_ch);
-	dma_abort_channel(t->sample_dma.base, 1u << t->sample_dma.channel);
+	t->sample_abort_pending = false;
 	dma_clear_transfer_status(t->sample_dma.base, t->sample_dma.channel);
 
 	uint8_t tidx = (uint8_t)(t - dshot_timers);
@@ -1035,6 +1227,7 @@ static void bdshot_finish_capture_and_restore(dshot_timer_t *t)
 	t->rx_active         = false;
 
 	bdshot_restore_outputs(t);
+	return true;
 }
 
 static void bdshot_decode_pending(dshot_timer_t *t)
@@ -1056,6 +1249,8 @@ static void dshot_dma_tc_callback(DMA_Type *ptr, uint32_t channel, void *user_da
 		return;
 	}
 
+	uint8_t completed = 0;
+
 	for (uint8_t sc = 0; sc < tmr->num_sub_ch; sc++) {
 		if (!(tmr->active_sub_mask & (1u << sc))) {
 			continue;
@@ -1065,9 +1260,15 @@ static void dshot_dma_tc_callback(DMA_Type *ptr, uint32_t channel, void *user_da
 			continue;
 		}
 
-		tmr->dma_done_mask |= (1u << sc);
+		completed = 1u << sc;
 		break;
 	}
+
+	if (completed == 0u) {
+		return;
+	}
+
+	tmr->dma_done_mask |= completed;
 
 	if (tmr->dma_done_mask != tmr->active_sub_mask) {
 		return;
@@ -1078,10 +1279,22 @@ static void dshot_dma_tc_callback(DMA_Type *ptr, uint32_t channel, void *user_da
 			bdshot_switch_to_input(tmr);
 		}
 
+		/* The last lane's TC ends the frame. Keep the existing pin-release
+		 * guard, then stop PWM before starting the independent sample timer.
+		 * The sample DMA is already armed, but TX pulses must not enter its
+		 * buffer and become the single accepted RX start. */
+		pwm_disable_dma_request(tmr->pwm, tmr->dma_req_mask);
+		pwm_stop_counter(tmr->pwm);
+		gptmr_channel_reset_count(tmr->sample_gptmr, tmr->sample_gptmr_ch);
+		gptmr_start_counter(tmr->sample_gptmr, tmr->sample_gptmr_ch);
+		tmr->active_sub_mask = 0;
+		tmr->dma_done_mask = 0;
+
 	} else {
 		/* The first trailing guard has already latched at reload. Stop here
 		 * rather than letting scheduler latency extend the PWM burst. */
 		pwm_stop_counter(tmr->pwm);
+		pwm_disable_dma_request(tmr->pwm, tmr->dma_req_mask);
 		tmr->dma_done_mask = 0;
 		nxsem_post(&tmr->dma_sem);
 	}
@@ -1128,9 +1341,10 @@ static void dshot_fill_dma_buffer(uint32_t *buf, uint16_t frame_data,
 {
 	uint16_t packet = frame_data;
 
-	for (uint8_t i = 0; i < DSHOT_BUFFER_SIZE; i++) {
-		buf[i] = 0x0;
-	}
+	/* Every data slot is overwritten below; clear only the three guards. */
+	buf[0] = 0;
+	buf[DSHOT_FRAME_BITS + 1u] = 0;
+	buf[DSHOT_FRAME_BITS + 2u] = 0;
 
 	for (uint8_t i = 1; i <= DSHOT_FRAME_BITS; i++) {
 		uint32_t raw_cmp = (packet & 0x8000) ? t1h : t0h;
@@ -1190,9 +1404,6 @@ int up_dshot_init(uint32_t channel_mask, unsigned dshot_freq,
 	}
 
 	s_bdshot_enabled = enable_bidirectional_dshot;
-
-	PX4_INFO("DShot: init freq=%u Hz, channels=0x%lx bidirectional=%u",
-		(unsigned)dshot_freq, (unsigned long)channel_mask, (unsigned)s_bdshot_enabled);
 
 	for (uint8_t t = 0; t < MAX_IO_TIMERS; t++) {
 		dshot_timer_deinit(t);
@@ -1291,6 +1502,7 @@ static int dshot_timer_init(uint8_t timer_index, unsigned dshot_freq)
 	t->trgm = trgm;
 	t->trgm_synci_out = TRGM_TRGOCFG_PWM_SYNCI;
 	t->active_sub_mask = 0;
+	t->tx_buf_valid_mask = 0;
 	t->dshot_freq = dshot_freq;
 
 	clock_add_to_group((clock_name_t)io_timers[timer_index].clock_name, 0);
@@ -1423,7 +1635,7 @@ static int dshot_timer_init(uint8_t timer_index, unsigned dshot_freq)
 		dma_req_mask |= (1UL << s_sub_ch_cmp_trig[sc]);
 	}
 
-	pwm_enable_dma_request(pwm, dma_req_mask);
+	pwm_disable_dma_request(pwm, dma_req_mask);
 	t->dma_req_mask = dma_req_mask;
 
 	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
@@ -1449,7 +1661,8 @@ static int dshot_timer_init(uint8_t timer_index, unsigned dshot_freq)
 		uint32_t dst_addr = (uint32_t)core_local_mem_to_sys_address(
 			0, (uint32_t)&pwm->CMP[cmp_data_idx]);
 
-		dma_channel_config_t *cfg = &t->dma_cfg[sc];
+		dma_channel_config_t config = {0};
+		dma_channel_config_t *cfg = &config;
 
 		dma_default_channel_config(t->dma_res[sc].base, cfg);
 
@@ -1465,7 +1678,25 @@ static int dshot_timer_init(uint8_t timer_index, unsigned dshot_freq)
 		cfg->dst_mode       = DMA_HANDSHAKE_MODE_HANDSHAKE;
 		cfg->linked_ptr     = 0;
 		cfg->size_in_byte   = DSHOT_BUFFER_SIZE * 4;
-		cfg->interrupt_mask = DMA_INTERRUPT_MASK_TERMINAL_COUNT;
+		/* Only TC is unmasked below, before caching the register image. */
+		cfg->interrupt_mask = DMA_INTERRUPT_MASK_ALL;
+
+		DMA_Type *base = t->dma_res[sc].base;
+		uint8_t ch = t->dma_res[sc].channel;
+
+		if (status_success != dma_setup_channel(base, ch, cfg, false)) {
+			PX4_ERR("DShot: timer %u lane %u: TX DMA setup failed", timer_index, sc);
+			return -1;
+		}
+
+		dma_enable_channel_interrupt(base, ch, DMA_INTERRUPT_MASK_TERMINAL_COUNT);
+		dshot_tx_dma_t *image = &t->tx_dma[sc];
+		image->src_addr = base->CHCTRL[ch].SRCADDR;
+		image->dst_addr = base->CHCTRL[ch].DSTADDR;
+		image->transize = base->CHCTRL[ch].TRANSIZE;
+		image->ctrl = base->CHCTRL[ch].CTRL | DMA_CHCTRL_CTRL_ENABLE_MASK;
+		image->intstatus_clr = (DMA_INTSTATUS_TC_SET(1) | DMA_INTSTATUS_ABORT_SET(1)
+				       | DMA_INTSTATUS_ERROR_SET(1)) << ch;
 	}
 
 	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
@@ -1486,29 +1717,83 @@ static int dshot_timer_init(uint8_t timer_index, unsigned dshot_freq)
 	return 0;
 }
 
-static void dshot_timer_deinit(uint8_t timer_index)
+/* Reject late callbacks, mute outputs, drain DMA with request clocks running,
+ * then stop the clocks. Also handles partially initialized timers. */
+static uint8_t dshot_cancel_transfers(dshot_timer_t *t)
 {
-	dshot_timer_t *t = &dshot_timers[timer_index];
+	irqstate_t flags = px4_enter_critical_section();
+	t->active_sub_mask = 0;
+	t->dma_done_mask = 0;
+	uint8_t output_mask = 0;
 
-	if (t->timer_claimed) {
-		io_timer_unallocate_timer(timer_index);
-		t->timer_claimed = false;
+	if (t->pwm != NULL) {
+		for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+			uint8_t px4_ch = t->px4_ch_ofs[sc];
+			uint8_t output = timer_io_channels[px4_ch].timer_channel;
+			bool enabled = output < PWM_SOC_PWM_MAX_COUNT
+				       ? (t->pwm->PWMCFG[output] & PWM_PWMCFG_OEN_MASK) != 0u
+				       : (t->trgm != NULL && timer_io_channels[px4_ch].trgm_px != 0xFFu
+					  && (t->trgm->GCR & (1u << timer_io_channels[px4_ch].trgm_px)) != 0u);
+
+			if (enabled) {
+				output_mask |= 1u << sc;
+			}
+
+			dshot_set_output(t, sc, false);
+		}
 	}
 
-	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
-		io_timer_unallocate_channel(t->px4_ch_ofs[sc]);
+	for (uint8_t sc = 0; sc < DSHOT_MAX_CH_PER_TIMER; sc++) {
+		if ((t->dma_alloc_mask & (1u << sc)) && t->dma_res[sc].base != NULL) {
+			if (t->pwm != NULL && dma_channel_is_enable(t->dma_res[sc].base, t->dma_res[sc].channel)) {
+				pwm_enable_dma_request(t->pwm, t->dma_req_mask);
+				pwm_start_counter(t->pwm);
+			}
+
+			dshot_stop_dma(t->dma_res[sc].base, t->dma_res[sc].channel, false);
+		}
 	}
 
 	if (t->pwm != NULL) {
+		pwm_disable_dma_request(t->pwm, t->dma_req_mask);
 		pwm_stop_counter(t->pwm);
 	}
+
+	if (t->sample_dma.base != NULL) {
+		/* The sample DMA may be armed while a missed TX callback has
+		 * left GPTMR stopped. Supply requests for cancellation too. */
+		if (t->sample_gptmr != NULL && dma_channel_is_enable(t->sample_dma.base, t->sample_dma.channel)) {
+			gptmr_start_counter(t->sample_gptmr, t->sample_gptmr_ch);
+		}
+
+		dshot_stop_dma(t->sample_dma.base, t->sample_dma.channel, t->sample_abort_pending);
+	}
+
+	if (t->sample_gptmr != NULL) {
+		gptmr_stop_counter(t->sample_gptmr, t->sample_gptmr_ch);
+	}
+
+	t->sample_abort_pending = false;
+	t->rx_active = false;
+	t->rx_decode_pending = false;
+	px4_leave_critical_section(flags);
+	return output_mask;
+}
+
+static void dshot_timer_deinit(uint8_t timer_index)
+{
+	dshot_timer_t *t = &dshot_timers[timer_index];
+	irqstate_t flags = px4_enter_critical_section();
+	t->configured = false;
+	dshot_cancel_transfers(t);
+	px4_leave_critical_section(flags);
 
 	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
 		uint8_t px4_ch = t->px4_ch_ofs[sc];
 		uint8_t ch_idx = s_sub_ch_cmp_start[sc];
 
 		if (t->pwm != NULL) {
-			pwm_disable_output(t->pwm, timer_io_channels[px4_ch].timer_channel);
+			dshot_set_output(t, sc, false);
 			pwm_update_raw_cmp_edge_aligned(t->pwm, (uint8_t)(ch_idx + 1), 0);
 		}
 
@@ -1520,8 +1805,6 @@ static void dshot_timer_deinit(uint8_t timer_index)
 	if (t->pwm != NULL) {
 		pwm_issue_shadow_register_lock_event(t->pwm);
 	}
-
-	t->configured = false;
 
 	if (t->sem_initialized) {
 		nxsem_destroy(&t->dma_sem);
@@ -1547,18 +1830,17 @@ static void dshot_timer_deinit(uint8_t timer_index)
 			}
 
 			dma_mgr_release_resource(&t->dma_res[sc]);
+			t->dma_res[sc].base = NULL;
 		}
 
 		t->dma_alloc_mask &= ~(1u << sc);
 	}
 
-	/* sample_dma 的释放不能再用 bdshot_enabled 做条件：它在
-	 * setup_dshot_oversample_rx() 中先于 bdshot_enabled=true 申请 */
+	/* A failed RX setup may have allocated DMA before bdshot_enabled. */
 	if (t->sample_dma.base != NULL) {
-		dma_abort_channel(t->sample_dma.base, 1u << t->sample_dma.channel);
-		dma_mgr_release_resource(&t->sample_dma);
 		dmamux_config(HPM_DMAMUX, t->sample_dma.channel,
 			      t->sample_dmamux_src, false);
+		dma_mgr_release_resource(&t->sample_dma);
 		t->sample_dma.base = NULL;
 
 		if (t->sample_gptmr != NULL) {
@@ -1568,6 +1850,21 @@ static void dshot_timer_deinit(uint8_t timer_index)
 		t->bdshot_enabled = false;
 	}
 
+	/* Release IO ownership only after all pin/peripheral cleanup. */
+	if (t->timer_claimed) {
+		io_timer_unallocate_timer(timer_index);
+		t->timer_claimed = false;
+	}
+
+	for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+		io_timer_unallocate_channel(t->px4_ch_ofs[sc]);
+	}
+
+	t->pwm = NULL;
+	t->trgm = NULL;
+	t->sample_gptmr = NULL;
+	t->dma_req_mask = 0;
+	t->bdshot_enabled = false;
 	t->num_sub_ch = 0;
 	t->px4_ch_mask = 0;
 }
@@ -1581,7 +1878,9 @@ void dshot_motor_data_set(unsigned channel, uint16_t throttle, bool telemetry)
 	uint8_t timer_index = timer_io_channels[channel].timer_index;
 	bool invert_crc = (timer_index < MAX_IO_TIMERS) && dshot_timers[timer_index].bdshot_enabled;
 
-	uint16_t packet = dshot_compute_frame(throttle, invert_crc ? true : telemetry, invert_crc);
+	/* Inverted CRC selects bidirectional eRPM; the UART telemetry request
+	 * remains independently controlled by the upper-layer scheduler. */
+	uint16_t packet = dshot_compute_frame(throttle, telemetry, invert_crc);
 
 	dshot_channels[channel].frame_data = packet;
 	dshot_channels[channel].tx_pending = true;
@@ -1589,6 +1888,9 @@ void dshot_motor_data_set(unsigned channel, uint16_t throttle, bool telemetry)
 
 void up_dshot_trigger(void)
 {
+	dshot_timer_t *start_tmrs[MAX_IO_TIMERS];
+	uint8_t start_count = 0;
+
 	for (uint8_t timer_index = 0; timer_index < MAX_IO_TIMERS; timer_index++) {
 		dshot_timer_t *t = &dshot_timers[timer_index];
 
@@ -1597,7 +1899,9 @@ void up_dshot_trigger(void)
 		}
 
 		if (t->bdshot_enabled) {
-			bdshot_finish_capture_and_restore(t);
+			if (!bdshot_prepare_async_frame(t) || !bdshot_finish_capture_and_restore(t)) {
+				continue;
+			}
 		}
 
 		uint8_t tx_mask = 0;
@@ -1609,8 +1913,7 @@ void up_dshot_trigger(void)
 				dshot_channels[t->px4_ch_ofs[sc]].tx_pending = false;
 			}
 
-		} else
-		{
+		} else {
 			for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
 				uint8_t px4_ch = t->px4_ch_ofs[sc];
 
@@ -1625,8 +1928,13 @@ void up_dshot_trigger(void)
 			continue;
 		}
 
-		while (nxsem_trywait(&t->dma_sem) == 0) {
+		if (!t->bdshot_enabled) {
+			while (nxsem_trywait(&t->dma_sem) == 0) {
+			}
 		}
+
+		/* Prevent peripheral handshakes while any lane is being rearmed. */
+		pwm_disable_dma_request(t->pwm, t->dma_req_mask);
 
 		if (t->bdshot_enabled) {
 			t->rx_buf_idx ^= 1u;
@@ -1637,6 +1945,7 @@ void up_dshot_trigger(void)
 		t->dma_done_mask   = 0;
 
 		pwm_stop_counter(t->pwm);
+		/* PWMv1 reset does not stop the counter; keep the explicit stop. */
 		reset_pwm_counter(t);
 
 		for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
@@ -1646,26 +1955,23 @@ void up_dshot_trigger(void)
 
 			uint8_t px4_ch = t->px4_ch_ofs[sc];
 
-			dshot_fill_dma_buffer(s_dma_buf[timer_index][sc],
-					      dshot_channels[px4_ch].frame_data, t->t0h, t->t1h);
+			uint16_t frame_data = dshot_channels[px4_ch].frame_data;
 
-			dma_setup_channel(t->dma_res[sc].base, t->dma_res[sc].channel,
-					  &t->dma_cfg[sc], true);
+			/* DMA reads but never modifies the source buffer. Reuse identical
+			 * packets without rewriting 19 AHB SRAM words per lane. The valid
+			 * mask is cleared by initialization along with the timer state. */
+			if (!(t->tx_buf_valid_mask & (1u << sc)) || t->tx_frame_data[sc] != frame_data) {
+				dshot_fill_dma_buffer(s_dma_buf[timer_index][sc], frame_data, t->t0h, t->t1h);
+				t->tx_frame_data[sc] = frame_data;
+				t->tx_buf_valid_mask |= 1u << sc;
+			}
 
-			dma_enable_channel_interrupt(t->dma_res[sc].base, t->dma_res[sc].channel,
-						     DMA_INTERRUPT_MASK_TERMINAL_COUNT);
+			dshot_arm_tx_dma(t, sc);
 		}
-	}
 
-	dshot_timer_t *start_tmrs[MAX_IO_TIMERS];
-	uint8_t start_count = 0;
-
-	for (uint8_t timer_index = 0; timer_index < MAX_IO_TIMERS; timer_index++) {
-		dshot_timer_t *t = &dshot_timers[timer_index];
-
-		if (t->configured && t->active_sub_mask) {
-			start_tmrs[start_count++] = t;
-		}
+		pwm_enable_dma_request(t->pwm, t->dma_req_mask);
+		/* Do not restart a deferred timer based on its old active mask. */
+		start_tmrs[start_count++] = t;
 	}
 
 	irqstate_t flags = px4_enter_critical_section();
@@ -1675,11 +1981,6 @@ void up_dshot_trigger(void)
 		start_tmrs[i]->pwm->GCR |= PWM_GCR_CEN_MASK;
 
 		if (start_tmrs[i]->bdshot_enabled) {
-			gptmr_channel_reset_count(start_tmrs[i]->sample_gptmr,
-						  start_tmrs[i]->sample_gptmr_ch);
-			gptmr_start_counter(start_tmrs[i]->sample_gptmr,
-					    start_tmrs[i]->sample_gptmr_ch);
-
 			start_tmrs[i]->dir_switch_time = tx_now;
 			start_tmrs[i]->tx_start_time   = tx_now;
 		}
@@ -1702,54 +2003,25 @@ void up_dshot_trigger(void)
 	for (uint8_t timer_index = 0; timer_index < MAX_IO_TIMERS; timer_index++) {
 		dshot_timer_t *t = &dshot_timers[timer_index];
 
-		if (!t->configured || !t->active_sub_mask) {
+		if (!t->configured || t->bdshot_enabled || !t->active_sub_mask) {
 			continue;
 		}
 
-		if (t->bdshot_enabled) {
-			uint32_t frame_tx_us = (DSHOT_BUFFER_SIZE * 1000000u) / t->dshot_freq;
-			hrt_abstime deadline = t->tx_start_time + frame_tx_us + 15u;
+		if (nxsem_tickwait(&t->dma_sem, MSEC2TICK(10)) < 0) {
+			PX4_ERR("DShot: timer %u DMA timeout", timer_index);
 
-			while (!t->rx_active && hrt_absolute_time() < deadline) {
-			}
-
-		if (!t->rx_active) {
-				irqstate_t swflags = px4_enter_critical_section();
-
-				if (!t->rx_active) {
-					for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
-						if (t->active_sub_mask & (1u << sc)) {
-							dma_resource_t *res = &t->dma_res[sc];
-							dma_clear_transfer_status(res->base, res->channel);
-						}
-					}
-
-					bdshot_switch_to_input(t);
+			for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
+				if (!(t->active_sub_mask & (1u << sc))) {
+					continue;
 				}
 
-				px4_leave_critical_section(swflags);
+				dma_mgr_disable_channel(&t->dma_res[sc]);
 			}
-
-			pwm_stop_counter(t->pwm);
-			t->active_sub_mask = 0;
-			t->dma_done_mask   = 0;
-
-		} else {
-			if (nxsem_tickwait(&t->dma_sem, MSEC2TICK(10)) < 0) {
-				PX4_ERR("DShot: timer %u DMA timeout", timer_index);
-
-				for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
-					if (!(t->active_sub_mask & (1u << sc))) {
-						continue;
-					}
-
-					dma_mgr_disable_channel(&t->dma_res[sc]);
-				}
-			}
-
-			pwm_stop_counter(t->pwm);
-			t->active_sub_mask = 0;
 		}
+
+		pwm_disable_dma_request(t->pwm, t->dma_req_mask);
+		pwm_stop_counter(t->pwm);
+		t->active_sub_mask = 0;
 	}
 }
 
@@ -1763,43 +2035,25 @@ int up_dshot_arm(bool armed)
 		}
 
 		if (armed) {
-			pwm_start_counter(t->pwm);
+			if (!t->bdshot_enabled) {
+				pwm_start_counter(t->pwm);
+			}
 
 			for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
-				uint8_t px4_ch = t->px4_ch_ofs[sc];
-				pwm_enable_output(t->pwm,
-					timer_io_channels[px4_ch].timer_channel);
+				dshot_set_output(t, sc, true);
 			}
 
 		} else {
-			pwm_stop_counter(t->pwm);
-
-			/* 丢弃可能仍在途的 TX DMA，并清掉帧状态掩码：否则
-			 * disarm 瞬间的 TC 回调/残留掩码会留到下一次 rearm。 */
-			for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
-				if (t->dma_res[sc].base != NULL) {
-					dma_abort_channel(t->dma_res[sc].base, 1u << t->dma_res[sc].channel);
-					dma_clear_transfer_status(t->dma_res[sc].base, t->dma_res[sc].channel);
-				}
-			}
-
-			t->active_sub_mask = 0;
-			t->dma_done_mask   = 0;
+			dshot_cancel_transfers(t);
 
 			if (t->bdshot_enabled) {
-				gptmr_stop_counter(t->sample_gptmr, t->sample_gptmr_ch);
-				dma_abort_channel(t->sample_dma.base,
-						  1u << t->sample_dma.channel);
-				t->rx_active = false;
-				t->rx_decode_pending = false;
+				bdshot_restore_outputs(t);
 			}
 
 			for (uint8_t sc = 0; sc < t->num_sub_ch; sc++) {
-				uint8_t px4_ch = t->px4_ch_ofs[sc];
 				uint8_t ch_idx = s_sub_ch_cmp_start[sc];
 
-				pwm_disable_output(t->pwm,
-					timer_io_channels[px4_ch].timer_channel);
+				dshot_set_output(t, sc, false);
 
 				pwm_update_raw_cmp_edge_aligned(t->pwm,
 					(uint8_t)(ch_idx + 1), 0);
@@ -1872,15 +2126,33 @@ int up_bdshot_channel_status(uint8_t channel)
 		return 0;
 	}
 
-	return (hrt_absolute_time() - dshot_channels[channel].last_ok_us) < (hrt_abstime)100000u ? 1 : 0;
+	return (hrt_absolute_time() - dshot_channels[channel].last_ok_us) < DSHOT_BD_ONLINE_TIMEOUT_US ? 1 : 0;
 }
 
 void up_bdshot_status(void)
 {
+#if DSHOT_BD_RX_ERROR_STATS
+	bdshot_rx_stats_t stats[DSHOT_MAX_CHANNELS];
+	irqstate_t flags = px4_enter_critical_section();
+
+	/* Start the next measurement interval before logging, so frames received
+	 * while printing belong to the next status read and cannot be lost. */
+	for (unsigned ch = 0; ch < DSHOT_MAX_CHANNELS; ch++) {
+		stats[ch] = dshot_channels[ch].rx_stats;
+		dshot_channels[ch].rx_stats.frames = 0;
+		dshot_channels[ch].rx_stats.errors = 0;
+	}
+
+	px4_leave_critical_section(flags);
+#endif
+
 	PX4_INFO("dshot driver stats:");
 
 	if (s_bdshot_enabled) {
 		PX4_INFO("Bidirectional DShot enabled");
+#if DSHOT_BD_RX_ERROR_STATS
+		PX4_INFO("RX error rates since last status; counters reset for next interval");
+#endif
 	}
 
 	for (uint8_t timer_index = 0; timer_index < MAX_IO_TIMERS; timer_index++) {
@@ -1903,6 +2175,24 @@ void up_bdshot_status(void)
 			PX4_INFO("  Motor %u: erpm %ld, %s", px4_ch,
 				 (long)dshot_channels[px4_ch].erpm,
 				 up_bdshot_channel_status(px4_ch) ? "online" : "no reply");
+
+#if DSHOT_BD_RX_ERROR_STATS
+			if (t->bdshot_enabled) {
+				const bdshot_rx_stats_t *rx = &stats[px4_ch];
+
+				if (rx->frames != 0u) {
+					/* Integer arithmetic keeps floating point out of status.
+					 * Units are 0.001 percent; round to the nearest unit. */
+					uint32_t rate = (uint32_t)(((uint64_t)rx->errors * 100000u + rx->frames / 2u) / rx->frames);
+					PX4_INFO("    RX: frames %lu, errors %lu, error rate %lu.%03lu%%",
+						 (unsigned long)rx->frames, (unsigned long)rx->errors,
+						 (unsigned long)(rate / 1000u), (unsigned long)(rate % 1000u));
+
+				} else {
+					PX4_INFO("    RX: frames 0, errors 0, error rate N/A (no samples)");
+				}
+			}
+#endif
 		}
 	}
 }

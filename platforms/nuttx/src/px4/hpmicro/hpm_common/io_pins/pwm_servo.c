@@ -78,7 +78,8 @@ int up_pwm_servo_init(uint32_t channel_mask)
 
 	for (unsigned channel = 0; current != 0 &&  channel < MAX_TIMER_IO_CHANNELS; channel++) {
 		if (current & (1 << channel)) {
-			io_timer_set_enable(false, IOTimerChanMode_PWMOut, 1 << channel);
+			int mode = io_timer_get_channel_mode(channel);
+			io_timer_set_enable(false, (io_timer_channel_mode_t)mode, 1 << channel);
 			io_timer_unallocate_channel(channel);
 			current &= ~(1 << channel);
 		}

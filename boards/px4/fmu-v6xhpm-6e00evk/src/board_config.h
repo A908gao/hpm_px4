@@ -78,8 +78,10 @@
 #define BOARD_MTD_NUM_EEPROM        2 /* MTD: base_eeprom, imu_eeprom*/
 
 
-#define ADC_BATTERY_VOLTAGE_CHANNEL  0
-#define ADC_BATTERY_CURRENT_CHANNEL  1
+#define ADC_BATTERY_VOLTAGE_CHANNEL  15 /* PF07: ADC0.IN15 */
+#define ADC_BATTERY_CURRENT_CHANNEL  1  /* PF10: ADC0.IN1 */
+#define ADC_CHANNELS                 ((1U << ADC_BATTERY_VOLTAGE_CHANNEL) | \
+                                      (1U << ADC_BATTERY_CURRENT_CHANNEL))
 
 /* GPS1: UART2 TX=PA08, RX=PA09 (/dev/ttyS2).
  * RC: UART6 TX=PA24, RX=PA25. UART0 remains the debug console.

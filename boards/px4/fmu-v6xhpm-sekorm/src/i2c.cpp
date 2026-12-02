@@ -33,8 +33,22 @@
 
 #include <px4_arch/i2c_hw_description.h>
 #include <drivers/drv_hrt.h>
+#include <nuttx/arch.h>
 
 #if defined(CONFIG_I2C)
+
+static bool i2c_wait_scl_high(uint32_t gpio_clk_input)
+{
+	for (unsigned retry = 0; retry < 1000; retry++) {
+		if (px4_arch_gpioread(gpio_clk_input)) {
+			return true;
+		}
+
+		up_udelay(1);
+	}
+
+	return false;
+}
 
 /****************************************************************************
  * Name: board_i2cbus_clear
@@ -54,22 +68,43 @@
  ****************************************************************************/
 void board_i2cbus_clear(uint32_t gpio_sda, uint32_t gpio_clk)
 {
-    px4_arch_configgpio(gpio_sda);
-    px4_arch_configgpio(gpio_clk);
+	/* gpioread() selects DI for an input pinset and DO for an output
+	 * pinset. Read actual pad levels without reconfiguring the outputs.
+	 */
+	const uint32_t sda_input = (gpio_sda & ~GPIO_MODE_MASK) | GPIO_INPUT;
+	const uint32_t scl_input = (gpio_clk & ~GPIO_MODE_MASK) | GPIO_INPUT;
+	px4_arch_configgpio(gpio_sda | GPIO_OUTPUT_SET);
+	px4_arch_configgpio(gpio_clk | GPIO_OUTPUT_SET);
 
-    for (uint32_t i = 0; i < 9; i++) {
-        px4_arch_gpiowrite(gpio_clk, 1);
-        for (uint32_t j = 0; j < 5000; j++) {
-            __asm__ volatile("nop");
-        }
-        px4_arch_gpiowrite(gpio_clk, 0);
-        for (uint32_t j = 0; j < 5000; j++) {
-            __asm__ volatile("nop");
-        }
-    }
+	bool scl_high = i2c_wait_scl_high(scl_input);
 
-    px4_arch_unconfiggpio(gpio_sda);
-    px4_arch_unconfiggpio(gpio_clk);
+	for (unsigned i = 0; scl_high && i < 9 && !px4_arch_gpioread(sda_input); i++) {
+		px4_arch_gpiowrite(gpio_clk, 0);
+		up_udelay(5);
+		px4_arch_gpiowrite(gpio_clk, 1);
+		scl_high = i2c_wait_scl_high(scl_input);
+		up_udelay(5);
+	}
+
+	/* Generate STOP, with bounded clock-stretch waiting. Always release
+	 * both lines, including when a slave keeps SCL low.
+	 */
+	if (scl_high) {
+		px4_arch_gpiowrite(gpio_clk, 0);
+		px4_arch_gpiowrite(gpio_sda, 0);
+		up_udelay(5);
+		px4_arch_gpiowrite(gpio_clk, 1);
+
+		if (i2c_wait_scl_high(scl_input)) {
+			up_udelay(5);
+		}
+	}
+
+	px4_arch_gpiowrite(gpio_sda, 1);
+	px4_arch_gpiowrite(gpio_clk, 1);
+	up_udelay(5);
+	px4_arch_unconfiggpio(gpio_sda);
+	px4_arch_unconfiggpio(gpio_clk);
 }
 
 /****************************************************************************
@@ -122,8 +157,8 @@ int hpm_i2cbus_pins_init(int port)
 }
 
 constexpr px4_i2c_bus_t px4_i2c_buses[I2C_BUS_MAX_BUS_ITEMS] = {
-	initI2CBusExternal(PX4_BUS_NUMBER_TO_PX4(0)),
-	initI2CBusExternal(PX4_BUS_NUMBER_TO_PX4(1)),
+	initI2CBusInternal(PX4_BUS_NUMBER_TO_PX4(0)),
+	initI2CBusInternal(PX4_BUS_NUMBER_TO_PX4(1)),
 	//initI2CBusExternal(PX4_BUS_NUMBER_TO_PX4(2)),
 	//initI2CBusInternal(PX4_BUS_NUMBER_TO_PX4(3)),
 };

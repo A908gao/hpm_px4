@@ -78,6 +78,7 @@ public:
 	static int print_usage(const char *reason = nullptr);
 
 	int init();
+	int print_status() override;
 
 	int test();
 
@@ -105,6 +106,8 @@ private:
 	const bool 			_publish_adc_report;
 
 	perf_counter_t			_sample_perf;
+	perf_counter_t _sample_timeout_perf{perf_alloc(PC_COUNT, MODULE_NAME": sample timeout")};
+	hrt_abstime _last_timeout_message{0};
 
 	unsigned			_channel_count{0};
 	const uint32_t			_base_address;

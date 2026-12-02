@@ -2,6 +2,9 @@
 #
 # PX4 FMUv6X specific board sensors init
 #------------------------------------------------------------------------------
+# ADC for battery voltage/current sense
+board_adc start
+
 icm20602 -R 6 -s start
 bmm350 -I -b 4 start
 bmp388 -I -b 4 -a 0x77 start

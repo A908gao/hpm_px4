@@ -6,8 +6,11 @@
 ENTRY(__start)
 
 STACK_SIZE = 768;  /* CONFIG_IDLETHREAD_STACKSIZE */
-HEAP_SIZE = 230K;
-HEAP2_SIZE = 128K;
+/* DShot state, DMA buffers and lookup data now reside in DLM
+ * unconditionally. Use the HPM6750 EVK heap split to reserve room for
+ * static data, transferring 70 KiB to AXI while keeping 358 KiB total. */
+HEAP_SIZE = 160K;
+HEAP2_SIZE = 198K;
 
 MEMORY
 {

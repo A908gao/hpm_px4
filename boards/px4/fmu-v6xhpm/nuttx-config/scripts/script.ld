@@ -6,8 +6,13 @@
 ENTRY(__start)
 
 STACK_SIZE = 768;  /* CONFIG_IDLETHREAD_STACKSIZE */
-HEAP_SIZE = 230K;
-HEAP2_SIZE = 128K;
+/* Reserve DLM for DShot TX/RX buffers (16992 bytes), CPU/ISR state and
+ * the hot lookup/vtable data selected by dlm_code_includes.ld. The migrated
+ * layout uses about 73 KiB outside the heap; leave room for further growth.
+ * Transfer 70 KiB of the original DLM heap to AXI, preserving the original
+ * combined heap reservation of 230 KiB + 128 KiB = 358 KiB. */
+HEAP_SIZE = 160K;
+HEAP2_SIZE = 198K;
 
 MEMORY
 {
@@ -72,7 +77,20 @@ SECTIONS
         PROVIDE(__ramfunc_end__ = .);
     } > ILM
 
-    __axi_ramfunc_load_addr__ = __fast_load_addr__ + SIZEOF(.fast);
+    /* Select hot constants before AXI/Flash wildcard rules can claim them.
+     * c_startup copies this section using its load/run symbols. */
+    __fast_ram_init_load_addr__ = __fast_load_addr__ + SIZEOF(.fast);
+    .fast_ram.init : AT(__fast_ram_init_load_addr__) {
+        . = ALIGN(8);
+        __fast_ram_init_start__ = .;
+        KEEP(*(.fast_ram.init))
+        KEEP(*(.fast_ram.init.*))
+        INCLUDE "dlm_code_includes.ld"
+        . = ALIGN(8);
+        __fast_ram_init_end__ = .;
+    } > DLM
+
+    __axi_ramfunc_load_addr__ = __fast_ram_init_load_addr__ + SIZEOF(.fast_ram.init);
     .axi_ram_code : AT(__axi_ramfunc_load_addr__) {
         . = ALIGN(8);
         PROVIDE(__axi_ramfunc_start__ = .);
@@ -229,16 +247,6 @@ SECTIONS
         __noncacheable_init_end__ = .;
     } > NONCACHEABLE_RAM
 
-    __fast_ram_init_load_addr__ = __data_load_addr__ + SIZEOF(.data) + SIZEOF(.tdata) + SIZEOF(.noncacheable.init);
-    .fast_ram.init : AT(__fast_ram_init_load_addr__) {
-        . = ALIGN(8);
-        __fast_ram_init_start__ = .;
-        KEEP(*(.fast_ram.init))
-        KEEP(*(.fast_ram.init.*))
-        . = ALIGN(8);
-        __fast_ram_init_end__ = .;
-    } > DLM
-
     .bss (NOLOAD) : {
         . = ALIGN(8);
         __bss_start__ = .;
@@ -320,6 +328,8 @@ SECTIONS
 
     __fw_size__ = SIZEOF(.start) + SIZEOF(.vectors) + SIZEOF(.rel) + SIZEOF(.text) + SIZEOF(.data) + SIZEOF(.fast) + SIZEOF(.axi_ram_code) + SIZEOF(.tdata)
                 + SIZEOF(.noncacheable.init) + SIZEOF(.fast_ram.init) + SIZEOF(.eh_frame) + SIZEOF(.eh_frame_hdr) + SIZEOF(.init_section);
-    __last_addr__ = __fast_ram_init_load_addr__ + SIZEOF(.fast_ram.init);
+    __last_addr__ = __noncacheable_init_load_addr__ + SIZEOF(.noncacheable.init);
+    /* c_startup uses memcpy before either RAM code section is initialized. */
+    ASSERT((memcpy >= ORIGIN(FLASH)) && (memcpy < (ORIGIN(FLASH) + LENGTH(FLASH))), "memcpy must stay in Flash for c_startup")
     ASSERT(((__fw_size__ <= LENGTH(FLASH)) && (__last_addr__ <= (ORIGIN(FLASH) + LENGTH(FLASH)))), "******  FAILED! FLASH does not have enough space!  ******")
 }

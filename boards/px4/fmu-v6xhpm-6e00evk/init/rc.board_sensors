@@ -2,6 +2,9 @@
 #
 # PX4 FMUv6X specific board sensors init
 #------------------------------------------------------------------------------
+# ADC for battery voltage/current sense
+board_adc start
+
 icm20602 -R 6 -s start
 # PX4 bus 2 maps to HPM I2C1 (PE13 SCL / PE12 SDA).
 bmm350 -I -b 2 start

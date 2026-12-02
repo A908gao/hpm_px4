@@ -64,6 +64,9 @@
 
 /* I2C busses */
 
+/* Logical I2C1 (MS5611) and I2C2 (MMC5983MA). */
+#define BOARD_I2C_BUS_CLOCK_INIT {400000, 400000}
+
 /* Devices on the onboard buses.
  *
  * Note that these are unshifted addresses.
@@ -71,8 +74,17 @@
 #define BOARD_MTD_NUM_EEPROM        2 /* MTD: base_eeprom, imu_eeprom*/
 
 
-#define ADC_BATTERY_VOLTAGE_CHANNEL  0
-#define ADC_BATTERY_CURRENT_CHANNEL  1
+/* Battery sense inputs (ADC0):
+ *   voltage: PC16 = ADC0_INA12, VBAT via 10k/1k divider (VBAT / 11)
+ *   current: PC15 = ADC0_INA11, from the ESC connector (if provided)
+ */
+#define ADC_BATTERY_VOLTAGE_CHANNEL  12
+#define ADC_BATTERY_CURRENT_CHANNEL  11
+
+#define ADC_CHANNELS  ((1 << ADC_BATTERY_VOLTAGE_CHANNEL) | \
+                       (1 << ADC_BATTERY_CURRENT_CHANNEL))
+
+#define BOARD_ADC_POS_REF_V 3.3f
 
 /* RC Serial port: UART1 on PB24/PB25 (Receiver connector CN4) */
 #define RC_SERIAL_PORT                "/dev/ttyS1"

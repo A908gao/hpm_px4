@@ -71,8 +71,17 @@
 #define BOARD_MTD_NUM_EEPROM        2 /* MTD: base_eeprom, imu_eeprom*/
 
 
-#define ADC_BATTERY_VOLTAGE_CHANNEL  0
-#define ADC_BATTERY_CURRENT_CHANNEL  1
+/* Battery sense inputs (ADC0):
+ *   voltage: PC16 = ADC0_INA12, VBAT via 10k/1k divider (VBAT / 11)
+ *   current: PC15 = ADC0_INA11, from the ESC connector (if provided)
+ */
+#define ADC_BATTERY_VOLTAGE_CHANNEL  12
+#define ADC_BATTERY_CURRENT_CHANNEL  11
+
+#define ADC_CHANNELS  ((1 << ADC_BATTERY_VOLTAGE_CHANNEL) | \
+                       (1 << ADC_BATTERY_CURRENT_CHANNEL))
+
+#define BOARD_ADC_POS_REF_V 3.3f
 
 /* RC Serial port */
 #define RC_SERIAL_PORT                "/dev/ttyS6"
@@ -109,15 +118,18 @@
 #define GPIO_SPI3_MISO (GPIO_ALT | GPIO_AF5  | GPIO_PORTC | GPIO_PIN19)
 #define GPIO_SPI3_MOSI (GPIO_ALT | GPIO_AF5  | GPIO_PORTC | GPIO_PIN21)
 
-#define GPIO_nSAFETY_SWITCH_LED_OUT_INIT   /* PF07 */ (GPIO_INPUT|GPIO_FLOAT|GPIO_PORTF|GPIO_PIN7)
-#define GPIO_nSAFETY_SWITCH_LED_OUT        /* PF07 */ (GPIO_OUTPUT|GPIO_PUSHPULL|GPIO_OUTPUT_SET|GPIO_PORTF|GPIO_PIN7)
+#define GPIO_nSAFETY_SWITCH_LED_OUT_INIT   /* PA07, active low */ (GPIO_INPUT|GPIO_FLOAT|GPIO_PORTA|GPIO_PIN7)
+#define GPIO_nSAFETY_SWITCH_LED_OUT        /* PA07, active low */ (GPIO_OUTPUT|GPIO_PUSHPULL|GPIO_OUTPUT_SET|GPIO_PORTA|GPIO_PIN7)
 
 /* Enable the FMU to control it if there is no px4io fixme:This should be BOARD_SAFETY_LED(__ontrue) */
 #define GPIO_LED_SAFETY GPIO_nSAFETY_SWITCH_LED_OUT
 
-#define GPIO_SAFETY_SWITCH_IN              /* PF05 */ (GPIO_INPUT|GPIO_SMT|GPIO_PORTF|GPIO_PIN5)
+/* Use the EVK's PZ02 user button (SDK BOARD_BUTTON_PRESSED_VALUE = 0).
+ * The GPIO driver converts its active-low level to logical "pressed".
+ */
+#define GPIO_SAFETY_SWITCH_IN              /* PZ02 */ (GPIO_INPUT|GPIO_PULLUP|GPIO_SMT|GPIO_PORTZ|GPIO_PIN2)
 /* Enable the FMU to use the switch it if there is no px4io fixme:This should be BOARD_SAFTY_BUTTON() */
-#define GPIO_BTN_SAFETY GPIO_SAFETY_SWITCH_IN /* Enable the FMU to control it if there is no px4io */
+#define GPIO_BTN_SAFETY (GPIO_SAFETY_SWITCH_IN | GPIO_INPUT_INVERT)
 
 /* PWM */
 #define BOARD_NUM_IO_TIMERS         2

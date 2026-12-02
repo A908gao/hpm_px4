@@ -6,12 +6,14 @@
 ENTRY(__start)
 
 STACK_SIZE = 768;  /* CONFIG_IDLETHREAD_STACKSIZE */
-HEAP_SIZE = 100K;
-HEAP2_SIZE = 160K;
+/* Reserve DLM for the two DShot TX/RX buffer sets (16992 bytes), hot state
+ * and lookup data. Leave headroom for alignment and code/data size changes. */
+HEAP_SIZE = 80K;
 
 MEMORY
 {
-    FLASH (rx) : ORIGIN = 0x80000000, LENGTH = 16M
+    /* HPM6364 boot Flash capacity. */
+    FLASH (rx) : ORIGIN = 0x80000000, LENGTH = 4M
     ILM (wx) : ORIGIN = 0x00000000, LENGTH = 128K
     DLM (w) : ORIGIN = 0x00080000, LENGTH = 128K
     AXI_SRAM (wx) : ORIGIN = 0x01080000, LENGTH = 496K
@@ -46,7 +48,15 @@ SECTIONS
         . = ALIGN(8);
     } > FLASH
 
-    __vector_load_addr__ = ADDR(.start) + SIZEOF(.start);
+    /* Match cold functions before the broad RAM selectors below. This is
+     * normal XIP code, not copied by c_startup. Keep the reset entry first. */
+    .flash_cold : {
+        . = ALIGN(8);
+        INCLUDE "flash_code_includes.ld"
+        . = ALIGN(8);
+    } > FLASH
+
+    __vector_load_addr__ = ADDR(.flash_cold) + SIZEOF(.flash_cold);
     .vectors ORIGIN(ILM) : AT(__vector_load_addr__) {
         . = ALIGN(8);
         __vector_ram_start__ = .;
@@ -70,6 +80,8 @@ SECTIONS
         . = ALIGN(8);
         PROVIDE(__ramfunc_end__ = .);
     } > ILM
+
+    ASSERT((SIZEOF(.vectors) + SIZEOF(.fast)) <= (LENGTH(ILM) - 1K), "SEKORM: keep at least 1K ILM headroom for hot-path code growth")
 
     /* === DLM 数据段：必须在 .text 段之前定义，否则 .text 的 *(.rodata) glob 会先抢走 === */
     __axi_ramfunc_load_addr__ = __fast_load_addr__ + SIZEOF(.fast);
@@ -311,16 +323,21 @@ SECTIONS
     .heap2 (NOLOAD) : {
         . = ALIGN(8);
         __heap2_start__ = .;
-        . += HEAP2_SIZE;
-        . = ALIGN(8);
+        /* Reclaimed code space must become usable heap, not an unused gap.
+         * The DMA/non-cacheable area is a separate MEMORY region. */
+        . = ABSOLUTE(ORIGIN(AXI_SRAM) + LENGTH(AXI_SRAM));
         __heap2_end__ = .;
     } > AXI_SRAM
+
+    ASSERT((__heap2_end__ - __heap2_start__) >= 192K, "SEKORM: AXI heap below 192K; review RAM code/data placement")
 
     __noncacheable_start__ = ORIGIN(NONCACHEABLE_RAM);
     __noncacheable_end__ = ORIGIN(NONCACHEABLE_RAM) + LENGTH(NONCACHEABLE_RAM);
 
-    __fw_size__ = SIZEOF(.start) + SIZEOF(.vectors) + SIZEOF(.rel) + SIZEOF(.text) + SIZEOF(.data) + SIZEOF(.fast) + SIZEOF(.axi_ram_code) + SIZEOF(.tdata)
+    __fw_size__ = SIZEOF(.start) + SIZEOF(.flash_cold) + SIZEOF(.vectors) + SIZEOF(.rel) + SIZEOF(.text) + SIZEOF(.data) + SIZEOF(.fast) + SIZEOF(.axi_ram_code) + SIZEOF(.tdata)
                 + SIZEOF(.noncacheable.init) + SIZEOF(.fast_ram.init) + SIZEOF(.eh_frame) + SIZEOF(.eh_frame_hdr) + SIZEOF(.init_section);
     __last_addr__ = __fast_ram_init_load_addr__ + SIZEOF(.fast_ram.init);
+    /* c_startup uses memcpy before either RAM code section is initialized. */
+    ASSERT((memcpy >= ORIGIN(FLASH)) && (memcpy < (ORIGIN(FLASH) + LENGTH(FLASH))), "memcpy must stay in Flash for c_startup")
     ASSERT(((__fw_size__ <= LENGTH(FLASH)) && (__last_addr__ <= (ORIGIN(FLASH) + LENGTH(FLASH)))), "******  FAILED! FLASH does not have enough space!  ******")
 }

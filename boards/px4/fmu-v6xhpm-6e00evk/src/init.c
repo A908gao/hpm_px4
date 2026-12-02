@@ -99,6 +99,7 @@ __BEGIN_DECLS
 extern void led_init(void);
 extern void led_on(int led);
 extern void led_off(int led);
+extern void board_init_adc16_pins(void);
 
 extern uint8_t __vector_ram_start__[], __vector_ram_end__[], __vector_load_addr__[];
 extern uint8_t __bss_start__[], __bss_end__[];
@@ -249,6 +250,8 @@ hpm_boardinitialize(void)
 
 	px4_arch_configgpio(GPIO_LED_SAFETY);
 	px4_arch_configgpio(GPIO_BTN_SAFETY);
+
+	board_init_adc16_pins();
 
 	px4_platform_init();
 
