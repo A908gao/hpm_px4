@@ -50,7 +50,7 @@ namespace wq_configurations
 {
 static constexpr wq_config_t rate_ctrl{"wq:rate_ctrl", 3150, 0}; // PX4 inner loop highest priority
 
-static constexpr wq_config_t SPI0{"wq:SPI0", 2392, -1};
+static constexpr wq_config_t SPI0{"wq:SPI0", 2600, -1};
 static constexpr wq_config_t SPI1{"wq:SPI1", 2392, -2};
 static constexpr wq_config_t SPI2{"wq:SPI2", 2392, -3};
 static constexpr wq_config_t SPI3{"wq:SPI3", 2392, -4};
@@ -74,7 +74,7 @@ static constexpr wq_config_t INS3{"wq:INS3", 6000, -17};
 
 static constexpr wq_config_t hp_default{"wq:hp_default", 2800, -18};
 
-static constexpr wq_config_t uavcan{"wq:uavcan", 3624, -19};
+static constexpr wq_config_t uavcan{"wq:uavcan", 4000, -19};
 
 static constexpr wq_config_t ttyS0{"wq:ttyS0", 1728, -21};
 static constexpr wq_config_t ttyS1{"wq:ttyS1", 1728, -22};

@@ -71,10 +71,10 @@
 #define BOARD_MTD_NUM_EEPROM        2 /* MTD: base_eeprom, imu_eeprom*/
 
 
-/* EVK Mini raw ADC inputs: PE29 = ADC3_INA2, PE28 = ADC0_VINP14. */
+/* EVK Mini raw ADC inputs: PE29 = ADC3_INA2, PE25 = ADC0_VINP11. */
 #define SYSTEM_ADC_BASE             HPM_ADC3_BASE
 #define BOARD_ADC12_BASE            HPM_ADC0_BASE
-#define BOARD_ADC12_CHANNELS        (1U << 14)
+#define BOARD_ADC12_CHANNELS        (1U << 11)
 #define ADC_CHANNELS                ((1U << 2) | BOARD_ADC12_CHANNELS)
 #define BOARD_ADC_POS_REF_V         3.3f
 #define ADC_BATTERY_VOLTAGE_CHANNEL  (-1)
