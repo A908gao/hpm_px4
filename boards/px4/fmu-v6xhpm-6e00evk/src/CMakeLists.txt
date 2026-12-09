@@ -41,7 +41,6 @@ px4_add_library(drivers_board
 	mcan.c
 	hpm_mmcsd_spi.c
 	#xpi_fram.c
-	#xpi_nor_flash.c
 	${SRCS}
 )
 

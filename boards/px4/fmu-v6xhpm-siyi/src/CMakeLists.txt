@@ -40,7 +40,6 @@ px4_add_library(drivers_board
 	usb.c
 	sdhc.c
 	#xpi_fram.c
-	#xpi_nor_flash.c
 	${SRCS}
 )
 
