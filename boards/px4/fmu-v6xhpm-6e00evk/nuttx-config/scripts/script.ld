@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-ENTRY(_start)
+ENTRY(__start)
 
 STACK_SIZE = 768;  /* CONFIG_IDLETHREAD_STACKSIZE */
 /* Move 70 KiB of heap to AXI to make room for DLM hot data. */

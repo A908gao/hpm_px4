@@ -44,6 +44,8 @@ px4_add_library(drivers_board
 	${SRCS}
 )
 
+px4_hpm_add_board_sources(drivers_board)
+
 target_link_libraries(drivers_board
 	PRIVATE
 		arch_io_pins

@@ -1,0 +1,55 @@
+FMU-v6xHPM low-level board support
+================================
+
+These sources were moved from the NuttX SDK board px4_fmu_v6xhpm without
+changing hardware initialization or pin assignments. This is the single
+source location for this board's SDK board.h/board.c and pinmux support.
+Only low-level sources and this integration note are kept.
+Sources are registered once in the PX4 src/CMakeLists.txt; the unused
+SDK-style CMakeLists.txt has been removed.
+
+The NuttX defconfig selects HPM_BOARD_EXTERNAL. NuttX Make.config resolves
+this directory through BOARD_DIR/hpm and obtains the SoC directory names
+from Kconfig. It supplies common SDK includes and build-type definitions.
+The HPM architecture Make build loads this configuration itself; the
+common PX4 Make.defs.in needs no HPM-specific include hook. There is no
+board-specific scripts/Make.defs.
+
+PX4 compiles board.c, pinmux.c and optional clock.c in drivers_board, exactly
+like other PX4 board initialization and clock sources. They remain low-level
+C routines callable by NuttX before nx_start(); compilation ownership does
+not change their execution order. NuttX libarch contains SDK/SoC drivers
+and references to these board callbacks, but no duplicate board objects.
+CMake automatically tracks the board sources for incremental builds. The
+HPM-specific CMake helper tracks board headers and architecture Make files
+for NuttX consumers; common NuttX CMake rules need no HPM-specific handling.
+
+nuttx-config/include/board.h remains the NuttX board interface, while this
+directory's board.h is the SDK-facing hardware interface. PX4 application
+bring-up remains in ../../src. Include selection must preserve this division.
+
+All five PX4 HPM boards now use this directory layout and the shared
+px4_hpm_add_board_sources registration, with no board Make.defs. Validate by building
+px4_fmu-v6xhpm_default and by editing a board source/header and confirming
+that drivers_board is regenerated during an incremental build.
+
+Maintained interface
+--------------------
+
+board.c/board.h and pinmux.c/pinmux.h contain the callbacks used by NuttX,
+PX4 and the SDK components built by NuttX, plus their local dependencies.
+Unused SDK example helpers, pin assignments and declarations have been
+removed. LCD, audio, camera and demo timer/LED setup are not board APIs here.
+
+SPI, I2C, CAN and PWM pin configuration follows the existing PX4 board and
+architecture paths using px4_arch_configgpio(), which maps to
+hpm_config_gpio(). Do not add a parallel SDK example pin initialization path.
+Retain the low-level startup/clock/PMP/console callbacks and the UART, USB,
+ADC, SDXC or PHY callbacks actually provided for this board. External RAM
+startup hooks and their FEMC/pin dependencies must remain available when
+INIT_EXT_RAM_FOR_DATA is selected. Flash configuration and UF2 signature
+sections are part of the boot interface.
+
+When adding a peripheral, define its PX4 pins in the board configuration and
+use the PX4 initialization path. Add a low-level board callback only when a
+NuttX or SDK driver requires it; keep declarations and dependencies together.
