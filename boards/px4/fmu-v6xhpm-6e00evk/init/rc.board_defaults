@@ -26,12 +26,8 @@
 
 safety_button start
 
-# DroneCAN: enable by default so the uavcan backend comes up without the
-# ground station having to flip UAVCAN_ENABLE=3 on every fresh flash.
-# 3 = Sensors Automatic Config + ESC outputs.  "set-default" only fires
-# when the param hasn't been explicitly set yet, so an existing ground-
-# station override still wins.
-param set-default UAVCAN_ENABLE 3
+# Leave DroneCAN off by default; preserve an explicitly saved setting.
+param set-default UAVCAN_ENABLE 0
 
 # Output protocol on PWM0 (MAIN 1-4), selectable from QGroundControl:
 # DShot150/300/600/1200, OneShot, or PWM. "set-default" preserves the

@@ -1,8 +1,8 @@
-/* DShot driver (ISR + trigger + telemetry decode) and MCAN/UAVCAN driver:
- * keep off the XPI flash fetch path to avoid cache-miss stalls on the
- * timing-critical frame path */
+/* HPM6E00-specific AXI rules: PWMv2 DShot sections not selected by ILM
+ * and the MCAN/UAVCAN backend stay off the XPI flash fetch path. */
 *libarch_dshot.a:*(.text .text* .rodata .rodata*)
 *libuavcan_hpmicro_mcan_driver.a:*(.text .text* .rodata .rodata*)
+*(.text.*estimator*)
 *(.text.*Ekf*)
 *(.text.*EKF*)
 *(.text.ekf2_main*)
@@ -31,25 +31,13 @@
 *modules__sensors.a:*(.text.*matrix.*QuaternionIfE.*inversed*)
 *modules__sensors.a:*(.text.*matrix.*AxisAngleIfE.*)
 *modules__sensors.a:*(.text.*matrix.*Vector3IfE.*operator\*)
-*PositionControl.a:*(.text.*_ZN14PositionControl6updateEf)
-*PositionControl.a:*(.text.*_ZN14PositionControl14_velocityControlEf)
-*PositionControl.a:*(.text.*_ZN14PositionControl14_positionControlEv)
-*PositionControl.a:*(.text.*_ZN14PositionControl19_accelerationControlEv)
-*PositionControl.a:*(.text.*_ZN14PositionControl16getAttitudeSetpointER21vehicle_attitude_setpoint_sE)
-*PositionControl.a:*(.text.*_ZN14PositionControl8setStateERK17PositionControlStatesE)
-*PositionControl.a:*(.text.*_ZN14PositionControl14updateHoverThrustEf)
-*PositionControl.a:*(.text.*_ZN14PositionControl13setInputSetpointERK18trajectory_setpoint_sE)
+/* PositionControl's periodic core is selected by ilm_code_includes.ld. */
 *PositionControl.a:*(.text.*_ZN11ControlMath*)
-*PositionControl.a:*(.text.*_ZN14PositionControl9_inputValidEv)
-*PositionControl.a:*(.text.*_ZN14PositionControl21getLocalPositionSetpointER25vehicle_local_position_setpoint_sE)
-*AttitudeControl.a:*(.text*)
-*RateControl.a:*(.text*)
 *ActuatorEffectiveness.a:*(.text.*updateSetpoint*)
 *ActuatorEffectiveness.a:*(.text.*getEffectivenessMatrix*)
 *ActuatorEffectiveness.a:*(.text.*setFlightPhase*)
 *ActuatorEffectiveness.a:*(.text.*getUnallocatedControl*)
 *ActuatorEffectiveness.a:*(.text.*allocateAuxilaryControls*)
-*EKF2Utility.a:*(.text*)
 *ControlAllocation.a:*(.text*)
 *(.text.*estimator*)
 *modules__flight_mode_manager.a:*(.text*)

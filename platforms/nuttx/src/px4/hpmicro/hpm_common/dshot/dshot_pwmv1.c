@@ -54,14 +54,38 @@
 #include "hpm_dma_mgr.h"
 #include "hpm_soc.h"
 #include "hpm_misc.h"
-#include "dshot.h"
 #include "hpm_gpiom_drv.h"
 
 /*
- * DShot DMA glue: looks up per-PWM TRGM DMA source base and DMAMUX MOT
- * slot base from dshot_pwm_dma_map (defined board-side in board_config.h).
- * No hardcoded PWM data here.
+ * PWMv1 DMA routing: the TRGM source base is CMP9 (CMP10–12 follow it),
+ * and the DMAMUX source base is MOTx_0.
+ * Boards can define DSHOT_PWM_DMA_OVERRIDE and provide their own map.
  */
+struct dshot_pwm_dma_t {
+	PWM_Type *pwm;
+	uint8_t trgm_src_base;
+	uint8_t mot_src_base;
+};
+
+#ifndef DSHOT_PWM_DMA_OVERRIDE
+static const struct dshot_pwm_dma_t dshot_pwm_dma_map[] = {
+#if defined(HPM_PWM0) && defined(HPM_TRGM0_DMA_SRC_PWM0_CMP9) && defined(HPM_DMA_SRC_MOT0_0)
+	{HPM_PWM0, HPM_TRGM0_DMA_SRC_PWM0_CMP9, HPM_DMA_SRC_MOT0_0},
+#endif
+#if defined(HPM_PWM1) && defined(HPM_TRGM1_DMA_SRC_PWM1_CMP9) && defined(HPM_DMA_SRC_MOT1_0)
+	{HPM_PWM1, HPM_TRGM1_DMA_SRC_PWM1_CMP9, HPM_DMA_SRC_MOT1_0},
+#endif
+#if defined(HPM_PWM2) && defined(HPM_TRGM2_DMA_SRC_PWM2_CMP9) && defined(HPM_DMA_SRC_MOT2_0)
+	{HPM_PWM2, HPM_TRGM2_DMA_SRC_PWM2_CMP9, HPM_DMA_SRC_MOT2_0},
+#endif
+#if defined(HPM_PWM3) && defined(HPM_TRGM3_DMA_SRC_PWM3_CMP9) && defined(HPM_DMA_SRC_MOT3_0)
+	{HPM_PWM3, HPM_TRGM3_DMA_SRC_PWM3_CMP9, HPM_DMA_SRC_MOT3_0},
+#endif
+};
+
+static const unsigned dshot_pwm_dma_map_count =
+	sizeof(dshot_pwm_dma_map) / sizeof(dshot_pwm_dma_map[0]);
+#endif /* DSHOT_PWM_DMA_OVERRIDE */
 
 static const struct dshot_pwm_dma_t *dshot_find_pwm(PWM_Type *pwm)
 {
@@ -119,6 +143,7 @@ uint8_t dshot_get_mot_dma_src_base(PWM_Type *pwm)
 #define DSHOT_BD_DEADTIME_US        35u  /* 30us direction switch + 5us margin */
 #define DSHOT_BD_TX_TIMEOUT_US      15u
 #define DSHOT_DMA_ABORT_POLL_LIMIT  1000u
+#define DSHOT_RX_STOP_POLL_LIMIT    32u
 #define DSHOT_BD_ONLINE_TIMEOUT_US  100000u
 
 /* Optional RX frame/error counters and error-rate reporting. */
@@ -277,6 +302,7 @@ typedef struct {
 
 	dma_resource_t       sample_dma;          /* ONE sample DMA shared by all motors on this timer */
 	bool                 sample_abort_pending;
+	volatile bool        sample_dma_terminated;
 
 	/* which GPIO controller + port the timer module's motors live on */
 	GPIO_Type      *rx_gpio;
@@ -325,6 +351,7 @@ static bool s_bdshot_enabled;
 static void dshot_timer_deinit(uint8_t timer_index);
 static int  dshot_timer_init(uint8_t timer_index, unsigned dshot_freq);
 static uint8_t dshot_cancel_transfers(dshot_timer_t *t);
+static void bdshot_sample_dma_terminal(DMA_Type *base, uint32_t channel, void *arg);
 
 /* Channels 8 and above are reference outputs routed through TRGM, not
  * entries in the eight-element PWMCFG array. */
@@ -981,8 +1008,11 @@ static int setup_dshot_oversample_rx(uint8_t timer_index, unsigned dshot_freq, u
 	cfg->dst_mode       = DMA_HANDSHAKE_MODE_NORMAL;
 	cfg->linked_ptr     = 0;
 	cfg->size_in_byte   = t->bd_rx_count * sizeof(uint32_t);
-	/* RX completion, abort and error are polled, without callbacks. */
-	cfg->interrupt_mask = DMA_INTERRUPT_MASK_ALL;
+	/* Keep normal RX completion IRQs masked; latch abnormal termination. */
+	cfg->interrupt_mask = DMA_INTERRUPT_MASK_ALL & ~(DMA_INTERRUPT_MASK_ABORT | DMA_INTERRUPT_MASK_ERROR);
+	dma_mgr_install_chn_tc_callback(&t->sample_dma, bdshot_sample_dma_terminal, t);
+	dma_mgr_install_chn_abort_callback(&t->sample_dma, bdshot_sample_dma_terminal, t);
+	dma_mgr_install_chn_error_callback(&t->sample_dma, bdshot_sample_dma_terminal, t);
 
 	/* Validate once, initialize LLPOINTER/high words, and cache the SDK's
 	 * DMAv1 control image. Capture completion interrupts stay masked. */
@@ -1002,6 +1032,13 @@ static int setup_dshot_oversample_rx(uint8_t timer_index, unsigned dshot_freq, u
 	t->rx_active      = false;
 
 	return 0;
+}
+
+static void bdshot_sample_dma_terminal(DMA_Type *base, uint32_t channel, void *arg)
+{
+	(void)base;
+	(void)channel;
+	((dshot_timer_t *)arg)->sample_dma_terminated = true;
 }
 
 static void bdshot_arm_sample_dma(dshot_timer_t *t)
@@ -1025,6 +1062,7 @@ static void bdshot_arm_sample_dma(dshot_timer_t *t)
 	fencerw();
 	base->CHCTRL[ch].CTRL     = t->sample_ctrl;
 	t->sample_abort_pending = false;
+	t->sample_dma_terminated = false;
 
 	px4_leave_critical_section(flags);
 }
@@ -1174,6 +1212,44 @@ static bool bdshot_prepare_async_frame(dshot_timer_t *t)
 	return true;
 }
 
+static bool bdshot_stop_sample_dma(dshot_timer_t *t)
+{
+	DMA_Type *base = t->sample_dma.base;
+	const uint8_t ch = t->sample_dma.channel;
+	const uint32_t terminal = DMA_CHANNEL_STATUS_TC | DMA_CHANNEL_STATUS_ABORT | DMA_CHANNEL_STATUS_ERROR;
+	irqstate_t flags = px4_enter_critical_section();
+	const bool enabled = dma_channel_is_enable(base, ch);
+	bool stopped = t->sample_dma_terminated || (dma_check_transfer_status(base, ch) & terminal);
+
+	/* The shared DMA ISR can clear a masked TC. A naturally disabled
+	 * channel with no transfers left has finished; a forced disable has not. */
+	if (!t->sample_abort_pending && !enabled && dma_get_remaining_transfer_size(base, ch) == 0) {
+		stopped = true;
+	}
+
+	if (enabled) {
+		if (!stopped && !t->sample_abort_pending) {
+			dma_enable_channel_interrupt(base, ch, DMA_INTERRUPT_MASK_TERMINAL_COUNT);
+			dshot_abort_enabled_dma(base, ch);
+			t->sample_abort_pending = true;
+		}
+
+		/* Disable in this update: an abort alone may accept more requests.
+		 * Leave GPTMR running until any in-flight handshake has terminated. */
+		dma_disable_channel(base, ch);
+		fencerw();
+
+		for (unsigned i = 0; !stopped && i < DSHOT_RX_STOP_POLL_LIMIT; i++) {
+			stopped = (dma_check_transfer_status(base, ch) & terminal) != 0;
+		}
+	}
+
+	t->sample_dma_terminated = stopped;
+	const bool ready = stopped && !dma_channel_is_enable(base, ch);
+	px4_leave_critical_section(flags);
+	return ready;
+}
+
 static bool bdshot_finish_capture_and_restore(dshot_timer_t *t)
 {
 	if (!t->rx_active) {
@@ -1193,17 +1269,7 @@ static bool bdshot_finish_capture_and_restore(dshot_timer_t *t)
 		return false;
 	}
 
-	/* A normally completed capture needs no abort. In particular, never
-	 * issue CHABORT for the already-disabled channel: that violates the
-	 * DMAv1 register contract. For a partial capture issue it only once,
-	 * leaving the request clock running until the abort has settled. */
-	if (dma_channel_is_enable(t->sample_dma.base, t->sample_dma.channel)
-	    && !t->sample_abort_pending) {
-		dshot_abort_enabled_dma(t->sample_dma.base, t->sample_dma.channel);
-		t->sample_abort_pending = true;
-	}
-
-	if (dma_channel_is_enable(t->sample_dma.base, t->sample_dma.channel)) {
+	if (!bdshot_stop_sample_dma(t)) {
 		return false;
 	}
 
@@ -1899,7 +1965,10 @@ void up_dshot_trigger(void)
 		}
 
 		if (t->bdshot_enabled) {
-			if (!bdshot_prepare_async_frame(t) || !bdshot_finish_capture_and_restore(t)) {
+			const bool frame_ready = bdshot_prepare_async_frame(t);
+			const bool capture_finished = bdshot_finish_capture_and_restore(t);
+
+			if (!frame_ready || !capture_finished) {
 				continue;
 			}
 		}

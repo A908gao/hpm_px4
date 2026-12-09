@@ -1,201 +1,75 @@
-# SEKORM code and data placement
+# PX4 FMUv6XHPM-SEKORM 板级说明
 
-Build with `make px4_fmu-v6xhpm-sekorm_default`. Function placement is controlled
-by the files in `nuttx-config/scripts/`; the module selection, startup defaults,
-buffer sizes, task stacks and configured update rates retain their existing
-settings.
+本目录是 `px4_fmu_v6xhpm-sekorm` 目标板的 PX4 板级支持包（board support）。该板基于先楫半导体（HPMicro）的 HPM6364 SoC，运行 NuttX + PX4。下面分别说明 SoC、RAM 布局和主要传感器。
 
-## Layout
+>
+> 本文内容依据本目录及配套文件整理：
+> `default.px4board`、`firmware.prototype`、`nuttx-config/nsh/defconfig`、
+> `nuttx-config/include/board.h`、`nuttx-config/scripts/*.ld`、
+> `src/spi.cpp`、`src/i2c.cpp`、`init/rc.board_sensors`，
+> 以及 SDK 板级文件 `platforms/nuttx/NuttX/nuttx/arch/risc-v/src/hpmicro/hpm_sdk/boards/px4_fmu_v6xhpm-sekorm/board.{c,h}`。
 
-The linked memory capacities are 128 KiB ILM, 128 KiB DLM, 496 KiB cacheable
-AXI SRAM, 16 KiB non-cacheable RAM and 32 KiB AHB SRAM. These RAM capacities
-are also used by the current HPM6300EVK linker script.
+---
 
-| Region | Placement |
+## 1. SoC 基本信息与主频
+
+| 项目 | 内容 |
 | --- | --- |
-| ILM | Existing interrupt/scheduler/DShot/control hot paths, plus ICM42688P `RunImpl` and DRDY callback |
-| DLM | Hot data, DShot buffers, IMU virtual dispatch table, 80 KiB heap and idle stack |
-| AXI SRAM | Estimator prediction/fusion, remaining sensor FIFO processing, position control and recurring MAVLink transport/data streams; remaining space becomes the second heap |
-| Flash | Reset entry, explicitly selected cold lifecycle/diagnostic/status functions, then all remaining XIP code and read-only data |
+| SoC 型号 | HPM6364（先楫半导体 HPMicro，HPM6300 系列 |
+| CPU 内核 | 32 位 RISC-V |
+| 主频 | **648 MHz**（`BOARD_CPU_FREQ = 648000000UL`） |
+| FPU | 启用硬件单精度 FPU 与双精度 FPU（`CONFIG_HPM_ENABLE_FPU` / `CONFIG_HPM_ENABLE_DPFPU`） |
+| PX4/NuttX 运行核心 | **core0**（`BOARD_APP_CORE = HPM_CORE0`） |
+| Flash | 片外 XIP NOR，XIP 起始 `0x80000000`，链接脚本划分 4 MB（`CONFIG_XIP_FLASH_SIZE=4M`）；|
+| 片上 SRAM | 共 **768 KB**：128 KB ILM + 128 KB DLM + 496 KB AXI SRAM（另有 16 KB 非缓存 RAM、32 KB AHB SRAM） |
+| 板 ID | `6364`（`firmware.prototype`） |
 
-DLM is used for data here, not as an additional instruction memory.
+---
 
-`flash_code_includes.ld` is processed **before** the broad ILM/AXI selectors so
-constructors, destructors, CLI/status functions and selected low-rate MAVLink
-status streams are not pulled into RAM by a wildcard. The `.flash_cold`
-section executes directly from Flash; its size is included in the vector load
-address and firmware size calculations. RAM copy symbols used by startup are
-preserved. Recurring MAVLink transport, stream scheduling, and attitude/IMU/ESC
-serialization retain their RAM placement.
+## 2. RAM 布局（ILM / DLM / AXI 及主要模块）
 
-The ICM42688P paths are selected explicitly: inherited EVK rules for ICM20602
-do not match this board's actual IMU. Initialization/configuration/status remain
-in Flash; FIFO conversion is in AXI SRAM and the service/DRDY path, including
-the `I2CSPIDriver<ICM42688P>::Run` wrapper, is in ILM.
+链接脚本 `nuttx-config/scripts/script.ld` 定义的内存区域：
 
-The sensor-rule audit also replaces inherited BMP388/BMM350 rules with the
-drivers actually started by `init/rc.board_sensors`:
+| 区域 | 起始地址 | 大小 | 对应段 | 主要放置内容 |
+| --- | --- | --- | --- | --- |
+| **ILM** | `0x00000000` | 128 KB | `.vectors`、`.fast` | 中断向量表 + 极低延迟热代码 |
+| **DLM** | `0x00080000` | 128 KB | `.fast_ram.init`、`.fast_ram.bss`、`.heap`、`.stack` | 热数据/常量 + 堆 + 栈 |
+| **AXI_SRAM** | `0x01080000` | 496 KB | `.axi_ram_code`、`.data`、`.bss`、`.heap2` | 次热代码 + 全局数据 + 大堆 |
+| NONCACHEABLE_RAM | `0x010FC000` | 16 KB | `.noncacheable*` | DMA 描述符/缓冲区（非缓存） |
+| AHB_SRAM | `0xF0300000` | 32 KB | `.ahb_sram` | 专用 SRAM |
+| FLASH (XIP) | `0x80000000` | 4 MB | `.flash_code`、`.text`、`.rodata` 等 | 冷生命周期/CLI 代码 + 主体代码与只读数据（原地执行） |
 
-| Sensor | Bus | AXI recurring paths | DLM data |
-| --- | --- | --- | --- |
-| MMC5983MA | I2C2 | Run wrapper, RunImpl, register IO, publish_data, I2C read/write and PX4Magnetometer::update | Driver and I2C-interface vtables |
-| MS5611 | I2C1 | Run wrapper, RunImpl, measure/collect and I2C read/ioctl/measure | Driver and I2C-interface vtables |
+堆被拆成两块：DLM 中 `HEAP_SIZE = 84 KB`、AXI 中 `HEAP2_SIZE = 180 KB`，合计约 264 KB（`CONFIG_MM_REGIONS=2`）。ILM/DLM 中的代码和数据在启动时从 Flash 拷贝到对应 RAM（`c_startup`），因此 `memcpy` 特意保留在 Flash 中。
 
-Their constructors, initialization, probing, CLI/status, strings and unused SPI
-interface paths retain Flash placement. Dead demangled matrix selectors were
-removed; shared matrix leaves use the existing mangled-name ILM selections.
+> ILM/DLM/AXI/Flash 的具体归属由三个 `*_code_includes.ld` 精确控制；RAM 布局以 6300EVK 为基线，主要差异为：传感器不同 + 由于 sekorm heap 不足对 ram 布局进行的微调。
 
-AXI `.heap2` extends to the end of cacheable AXI SRAM, below the separately
-reserved non-cacheable region. A linker assertion requires at least 192 KiB of
-AXI heap. Both heaps are registered by NuttX with `CONFIG_MM_REGIONS=2`.
-Linker scripts, including their INCLUDE files, are tracked as link dependencies
-so editing a placement rule rebuilds the firmware.
+---
 
-## Prior verified layout capacities
+## 3. 主要传感器型号与总线
 
-These measurements precede the MMC5983MA/MS5611 and IMU Run-wrapper rule audit.
-That audit was checked against source and existing object section names only;
-it has not been compiled or linked. Rebuild to obtain current section sizes.
+启动脚本 `init/rc.board_sensors`，配合 `src/spi.cpp`、`src/i2c.cpp` 与 `default.px4board`。
 
-| Item | Original layout | Revised layout |
-| --- | ---: | ---: |
-| ILM vectors + code | 128048 B | 129464 B |
-| AXI code | 300240 B | 267224 B |
-| DLM heap | 81920 B | 81920 B |
-| AXI heap | 163840 B | 212736 B |
-| Total reserved heap | 245760 B | 294656 B |
+| 传感器 | 型号 | 功能 | 总线 | 说明 |
+| --- | --- | --- | --- | --- |
+| IMU | **InvenSense ICM42688P** | 加速度计 + 陀螺仪 | **SPI0**（PX4 bus 1） | `icm42688p -R 6 -s -f 20000 start`；CS = PA28，DRDY = PB11，安装旋转 -R 6；SPI 时钟请求 20 MHz（80 MHz 源下实际 20 MHz） |
+| 磁力计 | **MEMSIC MMC5983MA** | 三轴磁力计 | **内部 I2C1**（PX4 bus 2） | `mmc5983ma -I -b 2 start`；SCL = PA25，SDA = PA26 |
+| 气压计 | **TE MS5611** | 气压/高度 | **内部 I2C0**（PX4 bus 1） | `ms5611 -I -b 1 -a 0x77 start`；I2C 地址 0x77；SCL = PA23，SDA = PA24 |
+| OSD | **ATXXXX** | 图传 OSD | **SPI3**（PX4 bus 4） | CS = PC18，默认启用，20 Hz；`atxxxx -s -b 3 start` |
 
-Heap capacity increases by 48896 B (about 47.8 KiB). The code and data movement
-in that prior build is link-time verified; CPU load and runtime free memory
-require hardware measurements. The newly selected existing object sections
-contain 2562 B of AXI code, 56 B of ILM code and 336 B of DLM vtables before
-linker relaxation/alignment and duplicate elimination. These are not updated
-linked section sizes. NuttX `free` reports slightly less total heap because of allocator
-metadata. The linker's AXI **100% used** includes the free heap reservation and
-does not mean runtime exhaustion.
+**总线映射说明**（HPM 硬件总线从 0 开始，PX4 从 1 开始，`PX4_BUS_OFFSET = 1`）：
 
-## RAM usage versus CPU usage
+- I2C 总线在 `src/i2c.cpp` 中注册：
+  - `initI2CBusInternal(PX4_BUS_NUMBER_TO_PX4(0))` → PX4 bus 1 = 硬件 **I2C0**（PA23 SCL / PA24 SDA，板载 MS5611）
+  - `initI2CBusInternal(PX4_BUS_NUMBER_TO_PX4(1))` → PX4 bus 2 = 硬件 **I2C1**（PA25 SCL / PA26 SDA，板载 MMC5983MA）
+  - 外部 I2C、硬件 I2C3 在配置中保留但未启用（注释状态）
+- SPI 总线在 `src/spi.cpp` 中注册：
+  - **SPI0**：ICM42688P（CS = PA28，DRDY = PB11；SCK = PA30 / MISO = PA29 / MOSI = PA31）
+  - **SPI1**：MIC6200AL 冗余 IMU 预留（CS = PA28，DRDY = PB11；默认未启用）
+  - **SPI2**：板载 NOR Flash（CS = PC8）
+  - **SPI3**：ATXXXX OSD（CS = PC18）
+- RC 输入在 **UART1**（`/dev/ttyS1`）。
 
-On NuttX, `load_mon` computes these separately:
+**其他板载存储**：
 
-```text
-ram_usage = mallinfo().uordblks / mallinfo().arena
-load      = 1 - idle_time / elapsed_time
-```
-
-The preflight RAM percentage is allocated heap divided by registered heap, not
-all on-chip SRAM and not CPU use. Moving cold code out of AXI SRAM only improves
-that percentage if the released space is registered as heap. Moving hot code
-to ILM/AXI aims to reduce execution time; it consumes RAM and needs timing
-measurements. The two percentages are not interchangeable.
-
-Compare the two boards with the same workload, saved parameters, connected
-peripherals, airframe, EKF instances, sensor/control rates and MAVLink streams.
-The current EVK and SEKORM builds use different IMUs and optional modules;
-identical cores and linker patterns do not establish identical execution load.
-
-## Hardware checks
-
-### SPI clock selection
-
-The board startup explicitly requests 20 MHz for ICM42688P, the actual rate
-tested with stable FIFO/DRDY counters on an 80 MHz source. This is the SPI bus
-clock, not the IMU ODR or FIFO service rate. HPM's SDK timing helper accepts
-only exact supported dividers; previously
-the NuttX adapter passed arbitrary requested rates directly to that helper.
-A rejected request left the previous clock in place, while the PX4 transfer
-wrapper ignored the zero frequency return. Therefore a request for 24 MHz did
-not by itself prove that SCLK was actually 24 MHz.
-
-The NuttX adapter now selects the fastest hardware divider that does not exceed
-the request. For example, an 80 MHz source gives 20 MHz for a 24 MHz request;
-a 240 MHz source can generate exactly 24 MHz. `spi_probe` prints source,
-requested and actual clocks and accepts requests up to 24 MHz. Stop the IMU
-driver before probing its bus:
-
-```sh
-icm42688p -s -b 0 stop
-spi_probe -b 0 -m 3 -f 24000000
-icm42688p -s -b 0 -R 6 -f 20000 start
-```
-
-`spi_probe -f` uses Hz; `icm42688p -f` uses kHz. Compare repeated IMU status
-and work-queue measurements after restart. On-board testing confirmed an 80 MHz
-source, a 20 MHz actual clock for a 24 MHz request, approximately 794 Hz IMU
-service and stable zero missed/overflow counters during the reported test.
-
-### CPU optimizations without reducing rates
-
-The reported baseline was 76.82% task time, 3.66% scheduler time and 19.52%
-idle. I2C2 (11.377%), I2C1 (4.653%) and SPI3/OSD (2.861%) are concrete targets.
-The EVK starts different magnetometer/barometer drivers and has no ATXXXX
-startup in its board script. Its ICM20602 provides 4 kHz accel data, while this
-ICM42688P configuration provides 8 kHz accel data; both have 8 kHz gyro ODR.
-These are workload differences, not a measured attribution of the CPU gap.
-Modules merely compiled into an image do not consume periodic CPU unless run.
-
-The I2C timing-cache trial has been reverted at the user's request;
-`hpm_i2c_master.c` is restored to the repository baseline. The last reported
-hardware run still included that trial; rebuild before measuring its removal.
-I2C code-placement selections remain, without changing the driver's logic.
-
-The short-SPI polling trial has also been removed, including its Kconfig option,
-board setting, transfer-path changes and dedicated placement selections. The
-NuttX SPI driver's only remaining change is the clock-divider fix. Recurring
-I2C adapter/SDK code placement in AXI SRAM remains; existing ILM rules retain
-precedence, and the AXI heap assertion remains enabled.
-
-The latest reported run had 72.63% task time, 2.83% scheduler time and 24.53%
-idle. It ran for a different duration and had different downstream task rates,
-so the change cannot be attributed wholly to these optimizations. SPI3/OSD
-was 3.453%, versus 2.861% in the earlier snapshot: a CPU benefit from the
-now-reverted short-SPI policy was not established. Rebuild to measure the
-restored transfer policy.
-
-### Device inventory versus EVK
-
-| Device | 6300EVK board startup | SEKORM board startup |
-| --- | --- | --- |
-| IMU | ICM20602, SPI3 | ICM42688P, SPI0 |
-| Main magnetometer | BMM350, logical I2C4 | MMC5983MA, logical I2C2 |
-| Barometer | BMP388, logical I2C4 | MS5611, logical I2C1 |
-| Additional compass | Attempts IST8310 on logical I2C1; depends on attached hardware | No corresponding board-script start |
-| OSD | ATXXXX not enabled by the board configuration | ATXXXX on SPI3, default enabled, 20 Hz |
-
-The SEKORM work-queue report confirms one IMU, one magnetometer, one barometer
-and OSD, rather than an extra redundant sensor suite. Different drivers and
-measurement protocols must not be confused with additional physical sensors.
-GPS is configured on both boards. Optional FW/VTOL/rover modules compiled into
-SEKORM are not shown as running in the supplied report and cannot be counted
-as periodic CPU load merely because they are enabled in the image.
-
-For an isolated bench check of the extra display workload, record `top` and
-`work_queue status`, stop only `atxxxx -s -b 3 stop`, wait for the workload to
-settle, and record them again. Restore with `atxxxx -s -b 3 start`. This changes
-no saved parameters. A roughly 3.5% OSD thread cost alone cannot account for an
-approximately 20-percentage-point total-load gap. Stopping a sensor instead
-also changes estimator work and can add fault logging, confounding that test.
-
-### Runtime load
-
-Flash `build/px4_fmu-v6xhpm-sekorm_default/px4_fmu-v6xhpm-sekorm_default.px4`.
-Use normal startup and the existing saved parameters, then collect:
-
-```sh
-free
-ps
-top
-```
-
-After exiting `top`, collect:
-
-```sh
-listener cpuload -n 5
-work_queue status
-perf
-```
-
-Record the same outputs on HPM6300EVK. Check both heap headroom and largest
-free block, task CPU percentages, work-queue rates and per-cycle timings.
-Dataman's previously observed 116-byte stack margin is a separate stack issue;
-this placement-only change keeps the existing stack configuration.
+- FRAM：`src/xpi_fram.c`，经 XPI 接口，容量 32 KB（`FRAM_SIZE 0x8000`）
+- NOR Flash：`src/xpi_nor_flash.c`，SPI2 上 CS = PC8；`CONFIG_XPI_MTD` 已启用

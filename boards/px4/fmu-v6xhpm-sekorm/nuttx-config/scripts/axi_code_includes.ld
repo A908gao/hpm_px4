@@ -1,4 +1,7 @@
-*(.text.*estimator*)
+/* Keep the hot EKF/estimator paths here, but leave the infrequent landing
+ * target / mag bias / health-check / XRCE estimator helpers in XIP Flash to
+ * free AXI SRAM for the runtime heap (they are not periodic on this airframe). */
+*(EXCLUDE_FILE (*LandingTargetEstimator* *landing_target_estimator_main* *MagBiasEstimator* *HealthAndArmingChecks* *estimatorCheck* *uxrce_dds_client*) .text.*estimator*)
 *(.text.*Ekf*)
 *(.text.*EKF*)
 *(.text.ekf2_main*)
@@ -21,9 +24,12 @@
 *modules__sensors.a:*(.text.*SubscriptionCallbackWorkItem*)
 *modules__sensors.a:*(.text.*Subscription6update*)
 *modules__sensors.a:*(.text.*ModuleParams16updateParamsImplEv)
-/* Shared matrix leaves use the mangled-name selections in
- * ilm_code_includes.ld. Demangled forms such as "matrix.*...operator*"
- * do not match GCC's .text._ZN... section names. */
+*modules__sensors.a:*(.text.*matrix.*QuaternionIfE.*operator\*)
+*modules__sensors.a:*(.text.*matrix.*DcmIfE.*)
+*modules__sensors.a:*(.text.*matrix.*EulerIfE.*)
+*modules__sensors.a:*(.text.*matrix.*QuaternionIfE.*inversed*)
+*modules__sensors.a:*(.text.*matrix.*AxisAngleIfE.*)
+*modules__sensors.a:*(.text.*matrix.*Vector3IfE.*operator\*)
 /* PositionControl's periodic core is selected by ilm_code_includes.ld. */
 *PositionControl.a:*(.text.*_ZN11ControlMath*)                      /* ControlMath工具函数 */
 *ActuatorEffectiveness.a:*(.text.*updateSetpoint*)           /* updateSetpoint - 核心函数 */
@@ -35,44 +41,11 @@
 *modules__flight_mode_manager.a:*(.text*)
 *modules__mc_pos_control.a:*(.text*)
 
-/* FlightTask libraries are separate archives from flight_mode_manager.
- * Their per-cycle helpers previously fell through to Flash. Common/task
- * entry points selected by ILM take precedence over these mode helpers. */
-*FlightTaskManual*.a:*(.text.*_update* .text.*_scaleSticks* .text.*_respect* .text.*_terrainFollowing*)
-
-/* Task construction/destruction runs on the FMM cycle whenever the active
- * task changes or a task is rebuilt. Keep the parameter-loading leaves and
- * destructors in RAM instead of leaving them in Flash. */
-*FlightTask*.a:*(.text.*updateParamsImpl*)
-*FlightTask*.a:*(.text._ZN*FlightTask*D[012]Ev)
-
-/* Actual SEKORM IMU hot path. Startup/configuration/status stay in Flash;
- * RunImpl and DRDY are selected into ILM before this file is processed. */
-*drivers__imu__invensense__icm42688p.a:*(.text.*ICM42688P*FIFO* .text.*ICM42688P*Process*)
-*drivers__imu__invensense__icm42688p.a:*(.text.*ICM42688P*RegisterRead* .text.*ICM42688P*RegisterWrite*)
-*drivers__imu__invensense__icm42688p.a:*(.text.*ICM42688P*RegisterCheck* .text.*ICM42688P*SelectRegisterBank*)
-
-/* rc.board_sensors starts MMC5983MA on I2C2 and MS5611 on I2C1, not the
- * EVK's BMM350/BMP388. Select recurring paths, not entire driver archives.
- * Match the I2CSPIDriver::Run wrappers as well as each driver's RunImpl. */
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*I2CSPIDriverI9MMC5983MAE3Run*)
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA7RunImpl* .text.*MMC5983MA12publish_data*)
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA13read_register* .text.*MMC5983MA19read_register_block* .text.*MMC5983MA14write_register*)
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA_I2C4read* .text.*MMC5983MA_I2C5write*)
-*drivers_magnetometer.a:*(.text.*PX4Magnetometer6update*)
-
-*drivers__barometer__ms5611.a:*(.text.*I2CSPIDriverI6MS5611E3Run*)
-*drivers__barometer__ms5611.a:*(.text.*MS56117RunImpl* .text.*MS56117measure* .text.*MS56117collect*)
-*drivers__barometer__ms5611.a:*(.text.*MS5611_I2C4read* .text.*MS5611_I2C5ioctl* .text.*MS5611_I2C8_measure*)
-
-/* These buses service hundreds of sensor transactions per second. Place
- * the NuttX adapter and the SDK's recurring DMA/phase paths here as well
- * as the sensor-level methods above. Probe and bus initialization stay XIP. */
-*hpm_i2c_master.o(.text.hpm_i2c_transfer* .text.hpm_i2c_init .text.hpm_i2c_init.*)
-*hpm_i2c_master.o(.text.hpm_i2c_wait_for_dma_complete* .text.hpm_i2c_dma_tc_callback*)
-*hpm_i2c.o(.text.hpm_i2c_master_*_nonblocking*)
-*hpm_i2c.o(.text.hpm_i2c_read_trigger_dma* .text.hpm_i2c_write_trigger_dma* .text.hpm_i2c_master_phase_config*)
-*hpm_clock_drv.o(.text.clock_get_frequency*)
+/* Use SEKORM's actual sensor drivers. Keep their CLI entry objects and the
+ * SPI backends of the onboard I2C sensors XIP to preserve the AXI heap. */
+*drivers__imu__invensense__icm42688p.a:*(EXCLUDE_FILE (*icm42688p_main.cpp.obj) .text*)
+*drivers__barometer__ms5611.a:*(EXCLUDE_FILE (*ms5611_main.cpp.obj *ms5611_spi.cpp.obj) .text*)
+*drivers__magnetometer__memsic__mmc5983ma.a:*(EXCLUDE_FILE (*mmc5983ma_main.cpp.obj *mmc5983ma_spi.cpp.obj) .text*)
 
 *data_validator.a:*(.text.*DataValidator*put*)
 *data_validator.a:*(.text.*DataValidator*confidence*)

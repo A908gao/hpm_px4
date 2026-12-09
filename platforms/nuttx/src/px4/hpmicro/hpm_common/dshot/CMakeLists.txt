@@ -36,7 +36,7 @@
 if(HPM_CHIP_SELECT STREQUAL "HPM6E80" OR HPM_CHIP_SELECT STREQUAL "HPM5361")
 	set(dshot_source dshot_pwmv2.c)
 else()
-	set(dshot_source dshot.c)
+	set(dshot_source dshot_pwmv1.c)
 endif()
 
 px4_add_library(arch_dshot ${dshot_source})

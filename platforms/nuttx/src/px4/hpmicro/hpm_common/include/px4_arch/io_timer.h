@@ -120,7 +120,7 @@ typedef struct timer_io_channels_t {
  *
  * sample_clock is the GPTMR clock name (clock_gptmrN for the GPTMR
  * instance being used) so we don't have to enumerate every possible
- * clock_gptmrN at compile time in dshot.c (HPM6360 has GPTMR0-3,
+ * clock_gptmrN at compile time in the DShot driver (HPM6360 has GPTMR0-3,
  * HPM6750 has GPTMR0-7).
  */
 typedef struct bdshot_sample_timer_t {

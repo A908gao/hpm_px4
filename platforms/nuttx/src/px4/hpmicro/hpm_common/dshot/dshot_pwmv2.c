@@ -33,7 +33,7 @@
 
 /**
  * @file dshot_pwmv2.c
- * PWMv2/DMAv2 hardware port of dshot.c. Bidirectional TX completes in the
+ * PWMv2/DMAv2 hardware port of dshot_pwmv1.c. Bidirectional TX completes in the
  * DMA callback while GPIO oversampling captures the telemetry reply.
  * Initialization policy, telemetry validation and public status semantics
  * follow the PWMv1 driver.
@@ -86,6 +86,7 @@
 
 #define DSHOT_BD_TX_TIMEOUT_US      15u
 #define DSHOT_DMA_ABORT_POLL_LIMIT  1000u
+#define DSHOT_RX_STOP_POLL_LIMIT    32u
 
 /* Optional RX frame/error counters and error-rate reporting. */
 #ifndef DSHOT_BD_RX_ERROR_STATS
@@ -229,6 +230,7 @@ typedef struct {
 	dma_resource_t sample_dma;
 	dma_channel_config_t sample_cfg;
 	bool sample_abort_pending;
+	volatile bool sample_dma_terminated;
 	GPIO_Type *rx_gpio;
 	uint8_t rx_port;
 	uint8_t rx_pin_bit[DSHOT_MAX_CH_PER_TIMER];
@@ -276,6 +278,7 @@ static bool s_bdshot_enabled;
 static void dshot_timer_deinit(uint8_t timer_index);
 static int dshot_timer_init(uint8_t timer_index, unsigned dshot_freq);
 static uint8_t dshot_cancel_transfers(dshot_timer_t *t);
+static void bdshot_sample_dma_terminal(DMA_Type *base, uint32_t channel, void *arg);
 
 static int dshot_pwm_index(PWMV2_Type *pwm)
 {
@@ -873,9 +876,11 @@ static int setup_dshot_oversample_rx(uint8_t timer_index, unsigned dshot_freq, u
 	cfg->dst_mode = DMA_HANDSHAKE_MODE_NORMAL;
 	cfg->linked_ptr = 0;
 	cfg->size_in_byte = t->bd_rx_count * sizeof(uint32_t);
-	/* RX completion/abort/error are polled. In particular, do not overwrite
-	 * the SDK's default HALF_TC mask with just the TC mask. */
-	cfg->interrupt_mask = DMA_INTERRUPT_MASK_ALL;
+	/* Keep normal RX completion and half-transfer IRQs masked. */
+	cfg->interrupt_mask = DMA_INTERRUPT_MASK_ALL & ~(DMA_INTERRUPT_MASK_ABORT | DMA_INTERRUPT_MASK_ERROR);
+	dma_mgr_install_chn_tc_callback(&t->sample_dma, bdshot_sample_dma_terminal, t);
+	dma_mgr_install_chn_abort_callback(&t->sample_dma, bdshot_sample_dma_terminal, t);
+	dma_mgr_install_chn_error_callback(&t->sample_dma, bdshot_sample_dma_terminal, t);
 
 	/* DMAv2 has separate LLPOINTER and CHANREQCTRL registers. */
 	if (status_success != dma_setup_channel(t->sample_dma.base, t->sample_dma.channel, cfg, false)) {
@@ -909,6 +914,13 @@ static int setup_dshot_oversample_rx(uint8_t timer_index, unsigned dshot_freq, u
 	return 0;
 }
 
+static void bdshot_sample_dma_terminal(DMA_Type *base, uint32_t channel, void *arg)
+{
+	(void)base;
+	(void)channel;
+	((dshot_timer_t *)arg)->sample_dma_terminated = true;
+}
+
 static void bdshot_arm_sample_dma(dshot_timer_t *t)
 {
 	irqstate_t flags = px4_enter_critical_section();
@@ -923,6 +935,7 @@ static void bdshot_arm_sample_dma(dshot_timer_t *t)
 	dma_clear_transfer_status(base, ch);
 	base->CHCTRL[ch].CTRL = t->sample_ctrl;
 	t->sample_abort_pending = false;
+	t->sample_dma_terminated = false;
 	px4_leave_critical_section(flags);
 }
 
@@ -1065,6 +1078,44 @@ static bool bdshot_prepare_async_frame(dshot_timer_t *t)
 	return true;
 }
 
+static bool bdshot_stop_sample_dma(dshot_timer_t *t)
+{
+	DMA_Type *base = t->sample_dma.base;
+	const uint8_t ch = t->sample_dma.channel;
+	const uint32_t terminal = DMA_CHANNEL_STATUS_TC | DMA_CHANNEL_STATUS_ABORT | DMA_CHANNEL_STATUS_ERROR;
+	irqstate_t flags = px4_enter_critical_section();
+	const bool enabled = dma_channel_is_enable(base, ch);
+	bool stopped = t->sample_dma_terminated || (dma_check_transfer_status(base, ch) & terminal);
+
+	/* The shared DMA ISR can clear a masked TC. A naturally disabled
+	 * channel with no transfers left has finished; a forced disable has not. */
+	if (!t->sample_abort_pending && !enabled && dma_get_remaining_transfer_size(base, ch) == 0) {
+		stopped = true;
+	}
+
+	if (enabled) {
+		if (!stopped && !t->sample_abort_pending) {
+			dma_enable_channel_interrupt(base, ch, DMA_INTERRUPT_MASK_TERMINAL_COUNT);
+			dshot_abort_enabled_dma(base, ch);
+			t->sample_abort_pending = true;
+		}
+
+		/* Disable in this update: an abort alone may accept more requests.
+		 * Leave GPTMR running until any in-flight handshake has terminated. */
+		dma_disable_channel(base, ch);
+		fencerw();
+
+		for (unsigned i = 0; !stopped && i < DSHOT_RX_STOP_POLL_LIMIT; i++) {
+			stopped = (dma_check_transfer_status(base, ch) & terminal) != 0;
+		}
+	}
+
+	t->sample_dma_terminated = stopped;
+	const bool ready = stopped && !dma_channel_is_enable(base, ch);
+	px4_leave_critical_section(flags);
+	return ready;
+}
+
 static bool bdshot_finish_capture_and_restore(dshot_timer_t *t)
 {
 	if (!t->rx_active) {
@@ -1082,18 +1133,7 @@ static bool bdshot_finish_capture_and_restore(dshot_timer_t *t)
 		return false;
 	}
 
-	/* The longer DShot300 window may still be sampling at the next output
-	 * update. Abort only an enabled channel, once, and keep its handshake
-	 * clock running until DMA has relinquished the capture buffer. Stopping
-	 * GPTMR first can strand an in-flight peripheral handshake. CHABORT is
-	 * write-only; do not use the SDK helper's read/modify/write operation. */
-	if (dma_channel_is_enable(t->sample_dma.base, t->sample_dma.channel)
-	    && !t->sample_abort_pending) {
-		dshot_abort_enabled_dma(t->sample_dma.base, t->sample_dma.channel);
-		t->sample_abort_pending = true;
-	}
-
-	if (dma_channel_is_enable(t->sample_dma.base, t->sample_dma.channel)) {
+	if (!bdshot_stop_sample_dma(t)) {
 		return false;
 	}
 
@@ -1680,7 +1720,10 @@ void up_dshot_trigger(void)
 		}
 
 		if (t->bdshot_enabled) {
-			if (!bdshot_prepare_async_frame(t) || !bdshot_finish_capture_and_restore(t)) {
+			const bool frame_ready = bdshot_prepare_async_frame(t);
+			const bool capture_finished = bdshot_finish_capture_and_restore(t);
+
+			if (!frame_ready || !capture_finished) {
 				continue;
 			}
 		}

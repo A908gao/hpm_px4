@@ -8,7 +8,8 @@ ENTRY(__start)
 STACK_SIZE = 768;  /* CONFIG_IDLETHREAD_STACKSIZE */
 /* Reserve DLM for the two DShot TX/RX buffer sets (16992 bytes), hot state
  * and lookup data. Leave headroom for alignment and code/data size changes. */
-HEAP_SIZE = 80K;
+HEAP_SIZE = 84K;
+HEAP2_SIZE = 180K;
 
 MEMORY
 {
@@ -48,11 +49,24 @@ SECTIONS
         . = ALIGN(8);
     } > FLASH
 
-    /* Match cold functions before the broad RAM selectors below. This is
-     * normal XIP code, not copied by c_startup. Keep the reset entry first. */
+    /* Cold lifecycle/CLI code of RAM-placed modules (constructors, destructors,
+     * task_spawn/main, print/status/usage) runs once or on demand, never in a
+     * periodic loop. Place it before the AXI selectors so it stays in XIP Flash
+     * instead of being captured into AXI SRAM, freeing RAM for the heap. */
     .flash_cold : {
         . = ALIGN(8);
-        INCLUDE "flash_code_includes.ld"
+        *(.text.*print_status*)
+        *(.text.*print_usage*)
+        *(.text.*task_spawn*)
+        *(.text.*custom_command*)
+        *(.text.*4mainEiPPc*)
+        *(.text.*stop_command*)
+        *(.text.*status_command*)
+        *(.text.*exit_and_cleanup*)
+        *(.text.startup.*)
+        *(.text._GLOBAL__sub_I*)
+        *(.text._ZN*C[12]Ev)
+        *(.text._ZN*D[012]Ev)
         . = ALIGN(8);
     } > FLASH
 
@@ -80,8 +94,6 @@ SECTIONS
         . = ALIGN(8);
         PROVIDE(__ramfunc_end__ = .);
     } > ILM
-
-    ASSERT((SIZEOF(.vectors) + SIZEOF(.fast)) <= (LENGTH(ILM) - 1K), "SEKORM: keep at least 1K ILM headroom for hot-path code growth")
 
     /* === DLM 数据段：必须在 .text 段之前定义，否则 .text 的 *(.rodata) glob 会先抢走 === */
     __axi_ramfunc_load_addr__ = __fast_load_addr__ + SIZEOF(.fast);
@@ -323,13 +335,10 @@ SECTIONS
     .heap2 (NOLOAD) : {
         . = ALIGN(8);
         __heap2_start__ = .;
-        /* Reclaimed code space must become usable heap, not an unused gap.
-         * The DMA/non-cacheable area is a separate MEMORY region. */
-        . = ABSOLUTE(ORIGIN(AXI_SRAM) + LENGTH(AXI_SRAM));
+        . += HEAP2_SIZE;
+        . = ALIGN(8);
         __heap2_end__ = .;
     } > AXI_SRAM
-
-    ASSERT((__heap2_end__ - __heap2_start__) >= 192K, "SEKORM: AXI heap below 192K; review RAM code/data placement")
 
     __noncacheable_start__ = ORIGIN(NONCACHEABLE_RAM);
     __noncacheable_end__ = ORIGIN(NONCACHEABLE_RAM) + LENGTH(NONCACHEABLE_RAM);

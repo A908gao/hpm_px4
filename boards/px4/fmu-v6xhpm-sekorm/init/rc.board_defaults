@@ -24,8 +24,8 @@
 # 	param set-default UXRCE_DDS_PTCFG 2
 # fi
 
-# Enable OSD (AT7456E) by default
-param set-default OSD_ATXXXX_CFG 1
+# Leave OSD (AT7456E) off by default to conserve runtime heap.
+param set-default OSD_ATXXXX_CFG 0
 
 # Battery sense defaults:
 #   PC16 = ADC0.INA12 = battery voltage (VBAT through a 10k/1k divider)

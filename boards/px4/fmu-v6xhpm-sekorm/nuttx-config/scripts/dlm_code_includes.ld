@@ -10,12 +10,6 @@
 *drivers__device.a:*(.rodata .rodata* .srodata* )
 *drivers_gyroscope.a:*(.rodata .rodata* .srodata* )
 *drivers_accelerometer.a:*(.rodata .rodata* .srodata* )
-/* Hot virtual dispatch metadata for SEKORM's ICM42688P driver. */
-*drivers__imu__invensense__icm42688p.a:*(.rodata._ZTV9ICM42688P)
-/* Actual I2C sensor dispatch tables. Keep strings, probe/configuration
- * constants and the unused SPI-interface tables in Flash. */
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.rodata._ZTV9MMC5983MA .rodata._ZTV13MMC5983MA_I2C)
-*drivers__barometer__ms5611.a:*(.rodata._ZTV6MS5611 .rodata._ZTV10MS5611_I2C)
 *riscv_saveusercontext.o*(.rodata .rodata* .srodata*)
 *riscv_swint.o*(.rodata .rodata* .srodata*)
 *riscv_mtimer.o*(.rodata .rodata* .srodata*)
@@ -45,10 +39,6 @@
 *ControlAllocation.a:*(.rodata*)
 *modules__mag_bias_estimator.a:*(.rodata*)
 *modules__flight_mode_manager.a:*(.rodata*)
-/* Virtual calls from FMM reach task-library vtables, not just the manager's
- * own table. These small tables/constants are read each setpoint cycle. */
-*FlightTask*.a:*(.rodata._ZTV*FlightTask*)
-*FlightTask.a:*(.rodata.*FlightTask*empty_*)
 *modules__mc_pos_control.a:*(.rodata*)
 *vehicle_air_data.a:*(.rodata.*VehicleAirData3Run*.str*)
 *vehicle_air_data.a:*(.rodata._ZTVN7sensors14VehicleAirDataE)
@@ -58,6 +48,10 @@
 *hysteresis.a:*(.rodata*)
 *hpm_irq.o*(.rodata*)
 *hpm_delay.o*(.rodata*)
+/* Onboard sensor data follows the EVK's DLM placement policy. */
+*drivers__imu__invensense__icm42688p.a:*(.rodata .rodata* .srodata*)
+*drivers__barometer__ms5611.a:*(.rodata*)
+*drivers__magnetometer__memsic__mmc5983ma.a:*(.rodata*)
 *parameters.a:*(.srodata*)
 *parameters.a:*(.rodata._ZTV10ConstLayer*)
 *parameters.a:*(.rodata._ZTV*)                         /* vtable: param_get 虚派发 DynamicSparseLayer/ConstLayer */

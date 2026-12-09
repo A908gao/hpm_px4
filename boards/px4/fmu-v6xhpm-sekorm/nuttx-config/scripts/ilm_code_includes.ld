@@ -1,43 +1,4 @@
 *(.text.spi3_select)
-/* SEKORM's actual IMU: DRDY and the FIFO service state machine run at the
- * sensor work-queue rate. Keep bulk FIFO conversion in AXI SRAM. */
-*drivers__imu__invensense__icm42688p.a:*(.text.*I2CSPIDriverI9ICM42688PE3Run*)
-*drivers__imu__invensense__icm42688p.a:*(.text.*ICM42688P7RunImpl* .text.*ICM42688P9DataReady*)
-*drivers__imu__invensense__icm42688p.a:*(.text.*ICM42688P26DataReadyInterruptCallback*)
-
-/* Profile-guided replacement for the cold paths selected into .flash_cold.
- * Only recurring sensor IO is promoted, not whole driver archives. */
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*I2CSPIDriverI9MMC5983MAE3Run*)
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA7RunImpl* .text.*MMC5983MA12publish_data*)
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA13read_register* .text.*MMC5983MA19read_register_block* .text.*MMC5983MA14write_register*)
-*drivers__magnetometer__memsic__mmc5983ma.a:*(.text.*MMC5983MA_I2C4read* .text.*MMC5983MA_I2C5write*)
-*drivers_magnetometer.a:*(.text.*PX4Magnetometer6update*)
-*hpm_i2c_master.o(.text.hpm_i2c_transfer* .text.hpm_i2c_init .text.hpm_i2c_init.*)
-*hpm_i2c_master.o(.text.hpm_i2c_wait_for_dma_complete* .text.hpm_i2c_dma_tc_callback*)
-*hpm_i2c.o(.text.hpm_i2c_master_*_nonblocking* .text.hpm_i2c_read_trigger_dma* .text.hpm_i2c_write_trigger_dma* .text.hpm_i2c_master_phase_config* .text.hpm_i2c_initialize*)
-*hpm_i2c_drv.o(.text.i2c_init_master* .text.i2c_configure_timing*)
-*hpm_clock_drv.o(.text.clock_get_frequency*)
-
-/* nav_and_controllers is a shared queue, not the navigator module. Promote
- * measured FMM dispatch and common setpoint-generation paths explicitly. */
-*modules__flight_mode_manager.a:*(.text.*FlightModeManager3RunEv* .text.*FlightModeManager17start_flight_task*)
-*modules__flight_mode_manager.a:*(.text.*FlightModeManager*switchTask* .text.*FlightModeManager*generateTrajectorySetpoint*)
-*modules__flight_mode_manager.a:*(.text.*FlightModeManager*tryApplyCommandIfAny* .text.*FlightModeManager*handleCommand*)
-*FlightTask.a:*(.text.*FlightTask*updateInitialize* .text.*FlightTask6updateEv*)
-*FlightTask.a:*(.text.*FlightTask*_evaluate* .text.*FlightTask*_checkEkfResetCounters*)
-*FlightTask.a:*(.text.*FlightTask*getTrajectorySetpoint* .text.*FlightTask*_resetSetpoints*)
-*FlightTask.a:*(.text.*FlightTask*activate* .text.*FlightTask*reActivate* .text.*FlightTask*_setDefaultConstraints* .text.*FlightTask*_checkTakeoff*)
-/* Task-specific entry points are hot; larger mode-specific helpers stay in
- * AXI so the common sensor/control/ISR paths retain ILM headroom. */
-*FlightTaskManual*.a:*(.text.*updateInitialize* .text.*6updateEv*)
-*FlightTaskUtility.a:*(.text.*Sticks*checkAndUpdateStickInputs* .text.*Sticks*limitStickUnitLengthXY* .text.*Sticks*rotateIntoHeadingFrameXY*)
-*vehicle_magnetometer.a:*(.text.*VehicleMagnetometer3RunEv*)
-
-/* perf reported 358k param_get calls in about 53 seconds. The virtual
- * lookup leaves otherwise remain in Flash despite param_get being in RAM. */
-*parameters.a:*(.text.param_get .text.param_get.* .text.param_type .text.param_type.* .text.param_set_used)
-*parameters.a:*(.text.*ConstLayer3get* .text.*DynamicSparseLayer3get* .text.*DynamicSparseLayer8contains*)
-
 *(.text.spi_control_init)
 *(.text.spi_setfrequency)
 *(.text.spi_wait_idle)
