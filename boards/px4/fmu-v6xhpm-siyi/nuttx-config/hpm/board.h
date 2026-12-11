@@ -17,6 +17,7 @@
 #define BOARD_NAME          "px4_fmu_v6xhpm_siyi"
 #define BOARD_UF2_SIGNATURE (0x0A4D5048UL)
 #define BOARD_CPU_FREQ (816000000UL)
+/* Core used by the SDK board code and NuttX peripheral drivers. */
 #ifndef BOARD_RUNNING_CORE
 #define BOARD_RUNNING_CORE HPM_CORE0
 #endif

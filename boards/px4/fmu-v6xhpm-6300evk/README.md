@@ -18,7 +18,7 @@
 | CPU 内核 | 32 位 RISC-V |
 | 主频 | **648 MHz**（`BOARD_CPU_FREQ = 648000000UL`） |
 | FPU | 启用硬件单精度 FPU 与双精度 FPU（`CONFIG_HPM_ENABLE_FPU` / `CONFIG_HPM_ENABLE_DPFPU`） |
-| PX4/NuttX 运行核心 | **core0**（`BOARD_APP_CORE = HPM_CORE0`） |
+| PX4/NuttX 运行核心 | **core0**（`BOARD_RUNNING_CORE = HPM_CORE0`） |
 | Flash | 片外 XIP NOR，XIP 起始 `0x80000000`，链接脚本划分 16 MB（`CONFIG_XIP_FLASH_SIZE=16M`）；|
 | 片上 SRAM | 共 **768 KB**：128 KB ILM + 128 KB DLM + 496 KB AXI SRAM（另有 16 KB 非缓存 RAM、32 KB AHB SRAM；本板无 APB 备份 SRAM） |
 | 板 ID | `6300`（`firmware.prototype`） |
