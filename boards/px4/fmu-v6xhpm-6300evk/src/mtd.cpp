@@ -36,6 +36,7 @@
 
 #include <nuttx/spi/spi.h>
 #include <px4_platform_common/px4_manifest.h>
+#include <px4_arch/enet_manifest.h>
 
 #if defined(CONFIG_MTD)
 //                                                              KiB BS    nB
@@ -126,7 +127,9 @@ static const px4_mft_entry_s mtd_mft = {
 static const px4_mft_entry_s mft_mft = {
 	.type = MFT,
 #ifdef BOARD_HAS_HW_SPLIT_VERSIONING
-	.pmft = (void *)system_query_manifest ,//system_query_manifest,待完善
+	.pmft = (void *)system_query_manifest,
+#elif defined(CONFIG_BOARD_ETHERNET) && defined(CONFIG_HPM_ENET_DRV)
+	.pmft = (void *)hpm_query_manifest,
 #else
 	.pmft = (void *)NULL,
 #endif
