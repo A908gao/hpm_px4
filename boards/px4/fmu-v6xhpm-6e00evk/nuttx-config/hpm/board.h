@@ -13,6 +13,9 @@
 #include "hpm_clock_drv.h"
 #include "hpm_debug_console.h"
 #include "pinmux.h"
+#ifdef CONFIG_HPM_ENET_PHY
+#include "hpm_enet_phy.h"
+#endif
 
 #define BOARD_NAME          "px4_fmu_v6xhpm_hpm6e00evk"
 #define BOARD_UF2_SIGNATURE (0x0A4D5048UL)
@@ -65,6 +68,16 @@ void board_init_adc16_pins(void);
 uint32_t board_init_adc_clock(void *ptr, bool clk_src_bus);
 uint32_t board_init_can_clock(MCAN_Type *ptr);
 uint8_t board_get_enet_dma_pbl(ENET_Type *ptr);
+#ifdef CONFIG_HPM_ENET_PHY
+#define BOARD_ENET_RGMII_RST_GPIO       HPM_GPIO0
+#define BOARD_ENET_RGMII_RST_GPIO_INDEX GPIO_DO_GPIOA
+#define BOARD_ENET_RGMII_RST_GPIO_PIN   (14U)
+#define BOARD_ENET_RGMII_RST_HOLD_MS    (10U)
+#define BOARD_ENET_RGMII_RST_SETTLE_MS  (30U)
+#define BOARD_ENET_RGMII_TX_DLY         (0U)
+#define BOARD_ENET_RGMII_RX_DLY         (0U)
+hpm_stat_t board_enet_phy_get_bd_info(hpm_enet_phy_bd_info_t *bd_info);
+#endif
 hpm_stat_t board_enable_enet_irq(ENET_Type *ptr);
 void init_uart_pins(UART_Type *ptr);
 void init_usb_pins(USB_Type *ptr);

@@ -413,13 +413,13 @@ static int board_enet_mdio_write(hpm_enet_phy_bd_info_t *info, int addr, uint16_
 static void board_enet_phy_hw_init(hpm_enet_phy_dev_t *phydev)
 {
     ENET_Type *ptr = (ENET_Type *)phydev->bd_info.priv;
-    board_init_enet_pins(ptr);
 #if defined(CONFIG_HPM_ENET_RGMII)
     board_init_enet_rgmii_clock_delay(ptr);
 #elif defined(CONFIG_HPM_ENET_RMII)
     board_init_enet_rmii_reference_clock(ptr,
         phydev->bd_info.rmii.clk_src == HPM_ENET_PHY_REF_CLK_SRC_MAC);
 #endif
+    board_init_enet_pins(ptr);
 }
 #endif
 

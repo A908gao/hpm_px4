@@ -11,6 +11,7 @@
 #include "hpm_pcfg_drv.h"
 #include "hpm_femc_drv.h"
 #include "hpm_enet_drv.h"
+#include "hpm_gpio_drv.h"
 #include "hpm_usb_drv.h"
 #include "hpm_pllctlv2_drv.h"
 
@@ -477,3 +478,54 @@ void init_usb_pins(USB_Type *ptr)
         init_usb0_pins();
     }
 }
+
+#ifdef CONFIG_HPM_ENET_PHY
+static int board_enet_mdio_read(hpm_enet_phy_bd_info_t *bd_info, int phy_addr, uint16_t reg, uint16_t *val)
+{
+    ENET_Type *base = (ENET_Type *)bd_info->priv;
+
+    return (enet_read_phy(base, (uint32_t)phy_addr, reg, val) == status_success) ? 0 : -1;
+}
+
+static int board_enet_mdio_write(hpm_enet_phy_bd_info_t *bd_info, int phy_addr, uint16_t reg, uint16_t val)
+{
+    ENET_Type *base = (ENET_Type *)bd_info->priv;
+
+    return (enet_write_phy(base, (uint32_t)phy_addr, reg, val) == status_success) ? 0 : -1;
+}
+
+static void board_enet_phy_hw_init(hpm_enet_phy_dev_t *phydev)
+{
+    ENET_Type *base = (ENET_Type *)phydev->bd_info.priv;
+
+    clock_add_to_group(clock_eth0, 0);
+    enet_rgmii_set_clock_delay(base, BOARD_ENET_RGMII_TX_DLY, BOARD_ENET_RGMII_RX_DLY);
+    init_enet0_pins();
+    gpio_set_pin_output_with_initial(BOARD_ENET_RGMII_RST_GPIO, BOARD_ENET_RGMII_RST_GPIO_INDEX,
+                                     BOARD_ENET_RGMII_RST_GPIO_PIN, 0);
+}
+
+static void board_enet_phy_hw_reset(hpm_enet_phy_dev_t *phydev)
+{
+    (void) phydev;
+
+    gpio_write_pin(BOARD_ENET_RGMII_RST_GPIO, BOARD_ENET_RGMII_RST_GPIO_INDEX, BOARD_ENET_RGMII_RST_GPIO_PIN, 0);
+    board_delay_ms(BOARD_ENET_RGMII_RST_HOLD_MS);
+    gpio_write_pin(BOARD_ENET_RGMII_RST_GPIO, BOARD_ENET_RGMII_RST_GPIO_INDEX, BOARD_ENET_RGMII_RST_GPIO_PIN, 1);
+    board_delay_ms(BOARD_ENET_RGMII_RST_SETTLE_MS);
+}
+
+hpm_stat_t board_enet_phy_get_bd_info(hpm_enet_phy_bd_info_t *bd_info)
+{
+    hpm_enet_phy_bd_info_init(bd_info);
+    bd_info->phy_addr = HPM_ENET_PHY_PHY_ADDR_AUTO;
+    bd_info->ops.read = board_enet_mdio_read;
+    bd_info->ops.write = board_enet_mdio_write;
+    bd_info->ops.init = board_enet_phy_hw_init;
+    bd_info->ops.reset = board_enet_phy_hw_reset;
+    bd_info->if_type = HPM_ENET_PHY_INTERFACE_RGMII;
+    bd_info->priv = HPM_ENET0;
+
+    return status_success;
+}
+#endif

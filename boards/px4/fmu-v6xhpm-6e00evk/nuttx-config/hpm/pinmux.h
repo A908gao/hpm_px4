@@ -23,6 +23,7 @@ void init_uart6_pins(void);
 void init_puart_pins(void);
 void init_femc_pins(void);
 void init_usb0_pins(void);
+void init_enet0_pins(void);
 void init_adc16_pins(void);
 
 #ifdef __cplusplus
