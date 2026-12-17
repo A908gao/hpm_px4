@@ -2,13 +2,31 @@
 
 本目录是 `px4_fmu_v6xhpm` 目标板的 PX4 板级支持包（board support）。该板基于先楫半导体（HPMicro）的 HPM6750evkmini SoC，运行 NuttX + PX4。下面分别说明 SoC、RAM 布局和主要传感器。
 
-> 本文内容依据本目录及配套文件整理：
-> `default.px4board`、`firmware.prototype`、`nuttx-config/nsh/defconfig`、
-> `nuttx-config/include/board.h`、`nuttx-config/scripts/*.ld`、
-> `src/spi.cpp`、`src/i2c.cpp`、`init/rc.board_sensors`，
-> 以及 SDK 板级文件 `platforms/nuttx/NuttX/nuttx/arch/risc-v/src/hpmicro/hpm_sdk/boards/px4_fmu_v6xhpm/board.{c,h}`。
+## 信号接线表
 
----
+下表使用 SoC 引脚名和硬件外设编号。UART 的 TX、RX 以飞控为准，飞控 TX 接对端 RX，飞控 RX 接对端 TX。外接模块需共地。
+
+| 模块 | 外设 | 信号与引脚 |
+| --- | --- | --- |
+| ICM20602（IMU） | SPI3 | SCK PC02，MOSI PB30，MISO PC03，CS PB29，DRDY PD19 |
+| BMM350（磁力计） | I2C3 | SCL PB14，SDA PB13 |
+| BMP388（气压计，0x77） | I2C3 | SCL PB14，SDA PB13 |
+| 24LC64T（IMU EEPROM，0x50） | I2C3 | SCL PB14，SDA PB13 |
+| 24LC64T（底板 EEPROM，0x50） | I2C0 | SCL PB11，SDA PB10 |
+| IST8310（外置罗盘） | I2C0 | SCL PB11，SDA PB10 |
+| FM25V02A（FRAM） | SPI2 | SCK PB21，MOSI PB22，MISO PB25，CS PB24 |
+| SD 卡 | SDXC1 | CLK PD22，CMD PD21，D0～D3 依次为 PD18、PD17、PD27、PD26 |
+| GPS1 | UART13 | TX PZ09，RX PZ08 |
+| 遥控接收机（SBUS） | UART6 | PD24（输入）→ PD25（取反输出）→ PE27（RX，需跳线） |
+| 调试终端（Console） | UART0 | TX PY06，RX PY07 |
+| CAN 收发器（UAVCAN） | CAN1 | PE31（TX）接收发器 TXD，PE30（RX）接收发器 RXD |
+| 电调输出 1 | PWM0 CH4 | PB27 |
+| 电调输出 2 | PWM0 CH5 | PB26 |
+| 电调输出 3 | PWM1 CH0 | PB19 |
+| 电调输出 4 | PWM1 CH1 | PB18 |
+
+- **CAN** 为避免 CAN0 与 ENET1 的引脚冲突，当前固件使用 **CAN1**。从旧版接线迁移时，将收发器 TXD 从 PD14 改接 PE31，RXD 从 PD11 改接 PE30。详见 [CAN 引脚配置](src/can.c)。[板级配置](default.px4board) 启用 1 路 UAVCAN，[NuttX 默认配置](nuttx-config/nsh/defconfig) 将 CAN1 波特率设为 1 Mbps。
+- **SBUS** 接收机输出接 PD24，另用跳线将 PD25 接到 PE27。
 
 ## 1. SoC 基本信息与主频
 
@@ -37,7 +55,7 @@
 | NONCACHEABLE_RAM | `0x011F8000` | 32 KB | `.noncacheable*` | DMA 描述符/缓冲区（非缓存） |
 | AHB_SRAM | `0xF0300000` | 32 KB | `.ahb_sram` | 专用 SRAM |
 | APB_SRAM | `0xF40F0000` | 8 KB | `.backup_sram` | 备份 SRAM |
-| FLASH (XIP) | `0x80000000` | 4 MB | `.text`、`.rodata` 等 | 主体代码与只读数据（原地执行） |
+| FLASH (XIP) | `0x80000000` | 8 MB | `.text`、`.rodata` 等 | 主体代码与只读数据（原地执行） |
 
 堆被拆成两块：DLM 中 `HEAP_SIZE = 160 KB`、AXI 中 `HEAP2_SIZE = 198 KB`，合计约 358 KB（`CONFIG_MM_REGIONS=2`）。ILM/DLM 中的代码和数据在启动时从 Flash 拷贝到对应 RAM（`c_startup`），因此 `memcpy` 特意保留在 Flash 中。
 
@@ -45,28 +63,20 @@
 
 ---
 
-## 3. 主要传感器型号与总线
+## 3. 传感器启动与总线编号
 
-启动脚本 `init/rc.board_sensors`，配合 `src/spi.cpp`、`src/i2c.cpp` 与 `default.px4board`。
+硬件 SPI3 对应 PX4 SPI 总线 4。硬件 I2C0 对应 PX4 外部 I2C 总线 1，I2C3 对应 PX4 内部 I2C 总线 4。启动命令中的 `-b` 使用 PX4 总线号。
 
-| 传感器 | 型号 | 功能 | 总线 | 说明 |
-| --- | --- | --- | --- | --- |
-| IMU | **InvenSense ICM20602** | 加速度计 + 陀螺仪 | **SPI3**（PX4 bus 4） | `icm20602 -R 6 -s start`；CS = PB29，DRDY = PD19，安装旋转 -R 6；SPI 模式 |
-| 磁力计 | **Bosch BMM350** | 三轴磁力计 | **内部 I2C3**（PX4 bus 4） | `bmm350 -I -b 4 start`；SCL = PB14，SDA = PB13 |
-| 气压计 | **Bosch BMP388** | 气压/高度 | **内部 I2C3**（PX4 bus 4） | `bmp388 -I -b 4 -a 0x77 start`；I2C 地址 0x77，与 BMM350 共用 I2C3 |
+[传感器启动脚本](init/rc.board_sensors) 中的配置如下。
 
-**总线映射说明**（HPM 硬件总线从 0 开始，PX4 从 1 开始，`PX4_BUS_OFFSET = 1`）：
+```sh
+icm20602 -R 6 -s start
+bmm350 -I -b 4 start
+bmp388 -I -b 4 -a 0x77 start
+ist8310 -X -b 1 -R 10 start
+```
 
-- I2C 总线在 `src/i2c.cpp` 中注册：
-  - `initI2CBusExternal(PX4_BUS_NUMBER_TO_PX4(0))` → PX4 bus 1 = 硬件 **I2C0**（外部/GPS 口）
-  - `initI2CBusInternal(PX4_BUS_NUMBER_TO_PX4(3))` → PX4 bus 4 = 硬件 **I2C3**（内部，板载传感器）
-- SPI 总线在 `src/spi.cpp` 中注册，ICM20602 挂在硬件 **SPI3**（CS = PB29，DRDY = PD19）；SPI2 用于板载 NOR Flash（`SPIDEV_FLASH(0)`，CS = PB24）。
-- 启用的外设还包括：`CONFIG_HPM_I2C0/I2C3`、`CONFIG_HPM_SPI2/SPI3`（均带 DMA）、`CONFIG_HPM_CAN1`（UAVCAN，1 Mbps，1 路，PE31 TX / PE30 RX）、`CONFIG_HPM_SDXC1`（SD 卡）、UART6（RC 输入 `/dev/ttyS6`，SBUS 反向）等。
-
-**其他板载存储**：
-
-- FRAM：`src/xpi_fram.c`，XPI1（基址 `0xF3044000`），容量 32 KB（`FRAM_SIZE 0x8000`）
-- NOR Flash：`src/xpi_nor_flash.c`，经 XPI 接口，SPI2 上 CS = PB24
+核对接线时可查阅 [GPIO 定义](src/board_config.h)、[引脚复用](nuttx-config/hpm/pinmux.c)、[SPI 片选与中断](src/spi.cpp)、[I2C 总线](src/i2c.cpp)、[存储器配置](src/mtd.cpp)、[电调输出顺序](src/timer_config.cpp) 和 [SBUS 取反逻辑](src/init.c)。
 
 ## 4. 二次开发注意事项
 
