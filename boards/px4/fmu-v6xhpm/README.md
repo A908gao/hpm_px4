@@ -61,7 +61,7 @@
   - `initI2CBusExternal(PX4_BUS_NUMBER_TO_PX4(0))` → PX4 bus 1 = 硬件 **I2C0**（外部/GPS 口）
   - `initI2CBusInternal(PX4_BUS_NUMBER_TO_PX4(3))` → PX4 bus 4 = 硬件 **I2C3**（内部，板载传感器）
 - SPI 总线在 `src/spi.cpp` 中注册，ICM20602 挂在硬件 **SPI3**（CS = PB29，DRDY = PD19）；SPI2 用于板载 NOR Flash（`SPIDEV_FLASH(0)`，CS = PB24）。
-- 启用的外设还包括：`CONFIG_HPM_I2C0/I2C3`、`CONFIG_HPM_SPI2/SPI3`（均带 DMA）、`CONFIG_HPM_CAN0`（UAVCAN，1 Mbps，1 路）、`CONFIG_HPM_SDXC1`（SD 卡）、UART6（RC 输入 `/dev/ttyS6`，SBUS 反向）等。
+- 启用的外设还包括：`CONFIG_HPM_I2C0/I2C3`、`CONFIG_HPM_SPI2/SPI3`（均带 DMA）、`CONFIG_HPM_CAN1`（UAVCAN，1 Mbps，1 路，PE31 TX / PE30 RX）、`CONFIG_HPM_SDXC1`（SD 卡）、UART6（RC 输入 `/dev/ttyS6`，SBUS 反向）等。
 
 **其他板载存储**：
 

@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <nuttx/config.h>
+#include "hpm_soc_irq.h"
+#include <nuttx/irq.h>
 #include <uavcan_hpmicro_can/build_config.hpp>
 #include <uavcan_hpmicro_can/thread.hpp>
 #include <uavcan/driver/can.hpp>
@@ -14,24 +17,30 @@ namespace uavcan_hpmicro_can
 {
 	namespace hpmicro_can
 	{
-	/**
-	 * CANx register sets
-	 */
-	CAN_Type *const Can[UAVCAN_HPMICRO_NUM_IFACES] = {
-		reinterpret_cast<CAN_Type *>(HPM_CAN0)
-	#if UAVCAN_HPMICRO_NUM_IFACES > 1
-		,
-		reinterpret_cast<CAN_Type *>(HPM_CAN1)
-	#endif
-	#if UAVCAN_HPMICRO_NUM_IFACES > 2
-		,
-		reinterpret_cast<CAN_Type *>(HPM_CAN2)
-	#endif
-	#if UAVCAN_HPMICRO_NUM_IFACES > 3
-		,
-		reinterpret_cast<CAN_Type *>(HPM_CAN3)
-	#endif
+	// Logical interfaces follow the enabled physical ports in ascending order.
+	struct CanPort {
+		CAN_Type *base;
+		int irq;
+		int port;
 	};
+
+	const CanPort Can[] = {
+#ifdef CONFIG_HPM_CAN0
+		{HPM_CAN0, HPM_IRQn_CAN0, 0},
+#endif
+#ifdef CONFIG_HPM_CAN1
+		{HPM_CAN1, HPM_IRQn_CAN1, 1},
+#endif
+#ifdef CONFIG_HPM_CAN2
+		{HPM_CAN2, HPM_IRQn_CAN2, 2},
+#endif
+#ifdef CONFIG_HPM_CAN3
+		{HPM_CAN3, HPM_IRQn_CAN3, 3},
+#endif
+	};
+	static_assert(sizeof(Can) / sizeof(Can[0]) == UAVCAN_HPMICRO_NUM_IFACES,
+		      "CONFIG_BOARD_UAVCAN_INTERFACES must match enabled CAN ports");
+	static_assert(UAVCAN_HPMICRO_NUM_IFACES <= uavcan::MaxCanIfaces, "Too many UAVCAN interfaces");
 }
 constexpr unsigned long IDE       = (0x40000000U); // Identifier Extension
 constexpr unsigned long STID_MASK = (0x1FFC0000U); // Standard Identifier Mask
@@ -207,7 +216,7 @@ public:
 		, tx_fifo_len_(0)
 		, tx_irq_cnt_(0)
 	{
-		UAVCAN_ASSERT(self_index_ < UAVCAN_STM32H7_NUM_IFACES);
+		UAVCAN_ASSERT(self_index_ < UAVCAN_HPMICRO_NUM_IFACES);
 	}
 
 	/**
@@ -307,15 +316,15 @@ public:
 	template <unsigned RxQueueCapacity>
 	CanDriver(CanRxItem(&rx_queue_storage)[UAVCAN_HPMICRO_NUM_IFACES][RxQueueCapacity])
 		: update_event_(*this)
-		, if0_(hpmicro_can::Can[0], update_event_, 0, rx_queue_storage[0], RxQueueCapacity)
+		, if0_(hpmicro_can::Can[0].base, update_event_, 0, rx_queue_storage[0], RxQueueCapacity)
 #if UAVCAN_HPMICRO_NUM_IFACES > 1
-		, if1_(hpmicro_can::Can[1], update_event_, 1, rx_queue_storage[1], RxQueueCapacity)
+		, if1_(hpmicro_can::Can[1].base, update_event_, 1, rx_queue_storage[1], RxQueueCapacity)
 #endif
 #if UAVCAN_HPMICRO_NUM_IFACES > 2
-		, if2_(hpmicro_can::Can[2], update_event_, 2, rx_queue_storage[2], RxQueueCapacity)
+		, if2_(hpmicro_can::Can[2].base, update_event_, 2, rx_queue_storage[2], RxQueueCapacity)
 #endif
 #if UAVCAN_HPMICRO_NUM_IFACES > 3
-		, if3_(hpmicro_can::Can[3], update_event_, 3, rx_queue_storage[3], RxQueueCapacity)
+		, if3_(hpmicro_can::Can[3].base, update_event_, 3, rx_queue_storage[3], RxQueueCapacity)
 
 #endif
 		, num_ifaces_(UAVCAN_HPMICRO_NUM_IFACES)

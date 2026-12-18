@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <nuttx/config.h>
 #include <uavcan_hpmicro_mcan/build_config.hpp>
 #include <uavcan_hpmicro_mcan/thread.hpp>
 #include <uavcan/driver/can.hpp>

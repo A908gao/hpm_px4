@@ -169,7 +169,7 @@ extern int board_read_VBUS_state(void);
 
 extern void rc_input_invert(bool invert);
 
-extern int hpm_init_can_pins(int port);
+extern int hpm_init_mcan_pins(int port);
 
 #include <px4_platform_common/board_common.h>
 

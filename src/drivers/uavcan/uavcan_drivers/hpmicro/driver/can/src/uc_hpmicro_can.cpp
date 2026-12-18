@@ -108,7 +108,7 @@ inline void handleTxInterrupt(uavcan::uint8_t iface_index, uint8_t flags)
 		UAVCAN_ASSERT(0);
 		return;
 	}
-	CAN_Type *ptr = hpmicro_can::Can[iface_index];
+	CAN_Type *ptr = hpmicro_can::Can[iface_index].base;
 	/*
 	 * Use the flags already read by the IRQ handler instead of re-reading from hardware,
 	 * as a second read may return stale or zero values if the register clears on read.
@@ -434,7 +434,9 @@ int CanIface::init(const uavcan::uint32_t bitrate, const OperatingMode mode)
 		ptpc_init_timer(HPM_PTPC, PTPC_PTPC_0);
 		ptpc_inited = true;
 	}
-	hpm_init_can_pins(self_index_);
+	if (hpm_init_can_pins(hpmicro_can::Can[self_index_].port) < 0) {
+		return -ErrLogic;
+	}
 		/*
 		* Set bit timings and prescalers (Nominal and Data bitrates)
 		*/
@@ -530,7 +532,7 @@ void CanIface::handleRxInterrupt(uavcan::uint8_t iface_index, uavcan::uint8_t fl
 		UAVCAN_ASSERT(0);
 		return;
 	}
-        ptr = hpmicro_can::Can[iface_index];
+        ptr = hpmicro_can::Can[iface_index].base;
 	/*
 	 * Use the flags already read by the IRQ handler instead of re-reading from hardware.
 	 */
@@ -734,7 +736,7 @@ uavcan::int16_t CanDriver::select(uavcan::CanSelectMasks &inout_masks,
 	if3_.discardTimedOutTxMailboxes(time);
 	{
 		CriticalSectionLocker cs_locker;
-		if3_.pollErrorFlagsFromISR();handleTxInterrupt
+		if3_.pollErrorFlagsFromISR();
 	}
 #endif
 
@@ -765,15 +767,15 @@ void CanDriver::initOnce()
 		assert(res >= 0);                                  \
 		up_enable_irq(irq);                                \
 	}
-	IRQ_ATTACH(HPM_IRQn_CAN0, can1_irq);
+	IRQ_ATTACH(hpmicro_can::Can[0].irq, can1_irq);
 # if UAVCAN_HPMICRO_NUM_IFACES > 1
-	IRQ_ATTACH(HPM_IRQn_CAN1, can2_irq);
+	IRQ_ATTACH(hpmicro_can::Can[1].irq, can2_irq);
 # endif
 # if UAVCAN_HPMICRO_NUM_IFACES > 2
-	IRQ_ATTACH(HPM_IRQn_CAN2, can3_irq);
+	IRQ_ATTACH(hpmicro_can::Can[2].irq, can3_irq);
 # endif
 # if UAVCAN_HPMICRO_NUM_IFACES > 3
-	IRQ_ATTACH(HPM_IRQn_CAN3, can4_irq);
+	IRQ_ATTACH(hpmicro_can::Can[3].irq, can4_irq);
 # endif
 # undef IRQ_ATTACH
 #endif
@@ -887,6 +889,9 @@ bool CanDriver::hadActivity()
 #if UAVCAN_HPMICRO_NUM_IFACES > 1
 	ret |= if1_.hadActivity();
 #endif
+#if UAVCAN_HPMICRO_NUM_IFACES > 2
+	ret |= if2_.hadActivity();
+#endif
 	return ret;
 }
 
@@ -903,19 +908,22 @@ extern "C"
 	static int can1_irq(const int irq, void *, void *)
 	{
 		uint8_t flags, error_flags;
-		if (irq == HPM_IRQn_CAN0) {
-			flags = can_get_tx_rx_flags(HPM_CAN0);
-			can_clear_tx_rx_flags(HPM_CAN0, flags);  // Clear before processing to avoid flag race
+		const auto &port = uavcan_hpmicro_can::hpmicro_can::Can[0];
+		if (irq == port.irq) {
+			flags = can_get_tx_rx_flags(port.base);
+			can_clear_tx_rx_flags(port.base, flags);  // Clear before processing to avoid flag race
 			if ((flags & CAN_EVENT_RECEIVE) != 0) {
 				uavcan_hpmicro_can::handleRxInterrupt(0, flags);
 			}
 			if (flags & CAN_EVENT_TX_SECONDARY_BUF) {
 				uavcan_hpmicro_can::handleTxInterrupt(0, flags);
 			}
-			error_flags = can_get_error_interrupt_flags(HPM_CAN0);
+			error_flags = can_get_error_interrupt_flags(port.base);
 			if (error_flags != 0) {
-				uavcan_hpmicro_can::ifaces[0]->handleBusOff();
-				can_clear_error_interrupt_flags(HPM_CAN0, error_flags);
+				if (uavcan_hpmicro_can::ifaces[0]) {
+					uavcan_hpmicro_can::ifaces[0]->handleBusOff();
+				}
+				can_clear_error_interrupt_flags(port.base, error_flags);
 			}
 		} else {
 			PANIC();
@@ -928,19 +936,22 @@ extern "C"
 	static int can2_irq(const int irq, void *, void *)
 	{
 		uint8_t flags, error_flags;
-		if (irq == HPM_IRQn_CAN1) {
-			flags = can_get_tx_rx_flags(HPM_CAN1);
-			can_clear_tx_rx_flags(HPM_CAN1, flags);  // Clear before processing to avoid flag race
+		const auto &port = uavcan_hpmicro_can::hpmicro_can::Can[1];
+		if (irq == port.irq) {
+			flags = can_get_tx_rx_flags(port.base);
+			can_clear_tx_rx_flags(port.base, flags);  // Clear before processing to avoid flag race
 			if ((flags & CAN_EVENT_RECEIVE) != 0) {
 				uavcan_hpmicro_can::handleRxInterrupt(1, flags);
 			}
 			if (flags & CAN_EVENT_TX_SECONDARY_BUF) {
 				uavcan_hpmicro_can::handleTxInterrupt(1, flags);
 			}
-			error_flags = can_get_error_interrupt_flags(HPM_CAN1);
+			error_flags = can_get_error_interrupt_flags(port.base);
 			if (error_flags != 0) {
-				uavcan_hpmicro_can::ifaces[1]->handleBusOff();
-				can_clear_error_interrupt_flags(HPM_CAN1, error_flags);
+				if (uavcan_hpmicro_can::ifaces[1]) {
+					uavcan_hpmicro_can::ifaces[1]->handleBusOff();
+				}
+				can_clear_error_interrupt_flags(port.base, error_flags);
 			}
 		} else {
 			PANIC();
@@ -955,19 +966,22 @@ extern "C"
 	static int can3_irq(const int irq, void *, void *)
 	{
 		uint8_t flags, error_flags;
-		if (irq == HPM_IRQn_CAN2) {
-			flags = can_get_tx_rx_flags(HPM_CAN2);
-			can_clear_tx_rx_flags(HPM_CAN2, flags);  // Clear before processing to avoid flag race
+		const auto &port = uavcan_hpmicro_can::hpmicro_can::Can[2];
+		if (irq == port.irq) {
+			flags = can_get_tx_rx_flags(port.base);
+			can_clear_tx_rx_flags(port.base, flags);  // Clear before processing to avoid flag race
 			if ((flags & CAN_EVENT_RECEIVE) != 0) {
 				uavcan_hpmicro_can::handleRxInterrupt(2, flags);
 			}
 			if (flags & CAN_EVENT_TX_SECONDARY_BUF) {
 				uavcan_hpmicro_can::handleTxInterrupt(2, flags);
 			}
-			error_flags = can_get_error_interrupt_flags(HPM_CAN2);
+			error_flags = can_get_error_interrupt_flags(port.base);
 			if (error_flags != 0) {
-				uavcan_hpmicro_can::ifaces[2]->handleBusOff();
-				can_clear_error_interrupt_flags(HPM_CAN2, error_flags);
+				if (uavcan_hpmicro_can::ifaces[2]) {
+					uavcan_hpmicro_can::ifaces[2]->handleBusOff();
+				}
+				can_clear_error_interrupt_flags(port.base, error_flags);
 			}
 		} else {
 			PANIC();

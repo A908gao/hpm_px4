@@ -60,7 +60,9 @@
 # error "Unknown OS"
 #endif
 
-extern "C" int hpm_init_mcan_pins(int port);
+static_assert(uavcan_hpmicro_mcan::hpmicro_mcan::CanCount == UAVCAN_HPMICRO_NUM_IFACES,
+	      "CONFIG_BOARD_UAVCAN_INTERFACES must match enabled MCAN ports");
+static_assert(UAVCAN_HPMICRO_NUM_IFACES <= uavcan::MaxCanIfaces, "Too many UAVCAN interfaces");
 
 extern "C"
 {
@@ -847,8 +849,14 @@ int CanIface::init(const uavcan::uint32_t bitrate, const OperatingMode mode)
 
 	UAVCAN_HPMICRO_LOG("mcan:%d init, bitrate=%lu", self_index_, (unsigned long)bitrate);
 
-	/* Configure board-level pin mux */
-	hpm_init_mcan_pins(self_index_);
+	/* Pin mux and PTPC routing use the physical port, not the UAVCAN index. */
+	const uint32_t can_idx = mcan_get_instance_from_base(can_);
+	const int pin_status = hpm_init_mcan_pins(static_cast<int>(can_idx));
+
+	if (pin_status < 0) {
+		UAVCAN_HPMICRO_LOG("MCAN%u pin mux failed: %d", unsigned(can_idx), pin_status);
+		return pin_status;
+	}
 
 	/* Bring up peripheral clock */
 	uint32_t can_src_clk_freq = init_can_clock(can_);
@@ -867,7 +875,6 @@ int CanIface::init(const uavcan::uint32_t bitrate, const OperatingMode mode)
 	 * even though PTPC0 itself is shared.
 	 */
 	{
-		const uint32_t can_idx = mcan_get_instance_from_base(can_);
 		status = ptpc_set_timer_output(HPM_PTPC, (uint8_t)can_idx, false);
 		if (status != status_success) {
 			UAVCAN_HPMICRO_LOG("mcan:%d ptpc_set_timer_output failed: %d",
