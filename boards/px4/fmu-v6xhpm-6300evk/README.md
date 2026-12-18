@@ -38,7 +38,7 @@
 | AHB_SRAM | `0xF0300000` | 32 KB | `.ahb_sram` | 专用 SRAM |
 | FLASH (XIP) | `0x80000000` | 16 MB | `.text`、`.rodata` 等 | 主体代码与只读数据（原地执行） |
 
-堆被拆成两块：DLM 中 `HEAP_SIZE = 80 KB`、AXI 中 `HEAP2_SIZE = 160 KB`，合计约 240 KB（`CONFIG_MM_REGIONS=2`）。ILM/DLM 中的代码和数据在启动时从 Flash 拷贝到对应 RAM（`c_startup`），因此 `memcpy` 特意保留在 Flash 中。
+堆分为两块：DLM 中 `HEAP_SIZE = 80K`、AXI 中 `HEAP2_SIZE = 176K`，合计 256 KiB（`CONFIG_MM_REGIONS=2`）。为给以太网、MAVLink Shell 和命令任务留出空间，各 MAVLink 消息流的 `send()` 实现及部分辅助估计代码在 Flash 中直接执行。启动时 `c_startup` 从 Flash 拷贝 RAM 代码和数据，因此 `memcpy` 也保留在 Flash 中。
 
 > ILM/DLM/AXI 的具体归属由三个 `*_code_includes.ld` 精确控制；
 

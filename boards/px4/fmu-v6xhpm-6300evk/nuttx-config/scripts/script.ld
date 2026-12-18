@@ -9,8 +9,8 @@ STACK_SIZE = 768;  /* CONFIG_IDLETHREAD_STACKSIZE */
 /* Reserve DLM for the two DShot TX/RX buffer sets (16992 bytes), hot state
  * and lookup data. Leave headroom for alignment and code/data size changes. */
 HEAP_SIZE = 80K;
-/* Reserve space for the network stack and socket pools in AXI SRAM. */
-HEAP2_SIZE = 144K;
+/* Leave room for the MAVLink shell and command tasks alongside Ethernet. */
+HEAP2_SIZE = 176K;
 
 MEMORY
 {

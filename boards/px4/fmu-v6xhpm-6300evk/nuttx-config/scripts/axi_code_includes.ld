@@ -1,4 +1,5 @@
-*(.text.*estimator*)
+/* Leave auxiliary estimator and reporting code in XIP Flash for heap space. */
+*(EXCLUDE_FILE (*LandingTargetEstimator* *landing_target_estimator_main* *MagBiasEstimator* *HealthAndArmingChecks* *estimatorCheck* *uxrce_dds_client*) .text.*estimator*)
 *(.text.*Ekf*)
 *(.text.*EKF*)
 *(.text.ekf2_main*)
@@ -90,7 +91,7 @@
 *modules__mavlink.a:*(.text.*Mavlink14handleCommands*)
 *modules__mavlink.a:*(.text.*MavlinkStream6update*)
 *modules__mavlink.a:*(.text.*MavlinkStream11update_data*)
-*modules__mavlink.a:*(.text.*4sendEv*)
+/* Individual stream send() implementations run from XIP Flash. */
 *modules__mavlink.a:*(.text.*MavlinkStream4send*)
 *modules__mavlink.a:*(.text.*_mav_finalize_message_chan_send*)
 *modules__mavlink.a:*(.text.*mavlink_start_uart_send*)
