@@ -61,7 +61,9 @@
 #define ZERO(buf, size)      FOR(i, 0, size) (buf)[i] = 0
 #define WIPE_CTX(ctx)        crypto_wipe(ctx   , sizeof(*(ctx)))
 #define WIPE_BUFFER(buffer)  crypto_wipe(buffer, sizeof(buffer))
+#ifndef MIN
 #define MIN(a, b)            ((a) <= (b) ? (a) : (b))
+#endif
 typedef uint8_t u8;
 typedef uint64_t u64;
 
