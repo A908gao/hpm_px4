@@ -170,9 +170,12 @@ ifeq ($(CONFIG_HPM_DAC_DRV),y)
   CHIP_CSRCS += hpmicro$(DELIM)hpm_sdk$(DELIM)drivers$(DELIM)src$(DELIM)hpm_dac_drv.c
 endif
 
-# Include board files
+# Include board files. PX4 compiles the external board sources from cmake,
+# so the arch library must not pull in the EVK board.c/pinmux.c as well.
+ifneq ($(CONFIG_HPM_BOARD_EXTERNAL),y)
 CHIP_CSRCS += hpmicro$(DELIM)hpm_sdk$(DELIM)boards$(DELIM)$(HPM_BOARD_SELECT)$(DELIM)board.c
 CHIP_CSRCS += hpmicro$(DELIM)hpm_sdk$(DELIM)boards$(DELIM)$(HPM_BOARD_SELECT)$(DELIM)pinmux.c
+endif
 
 # Include components files
 CHIP_CSRCS += hpmicro$(DELIM)hpm_sdk$(DELIM)components$(DELIM)debug_console$(DELIM)hpm_debug_console.c
@@ -191,6 +194,10 @@ endif
 
 ifeq ($(CONFIG_ENET_PHY_RTL8201),y)
 CHIP_CSRCS += hpmicro$(DELIM)hpm_sdk$(DELIM)components$(DELIM)enet_phy$(DELIM)rtl8201$(DELIM)hpm_rtl8201.c
+endif
+
+ifeq ($(CONFIG_ENET_PHY_LAN8742),y)
+CHIP_CSRCS += hpmicro$(DELIM)hpm_sdk$(DELIM)components$(DELIM)enet_phy$(DELIM)lan8742$(DELIM)hpm_lan8742.c
 endif
 
 ifeq ($(CONFIG_ENET_PHY_RTL8211),y)

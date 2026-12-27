@@ -30,8 +30,12 @@
  * Pre-processor Definitions
  ****************************************************************************/
 
+#ifndef ENET_TX_BUFF_COUNT
 #define ENET_TX_BUFF_COUNT  (40U)
+#endif
+#ifndef ENET_RX_BUFF_COUNT
 #define ENET_RX_BUFF_COUNT  (40U)
+#endif
 #define ENET_RX_BUFF_SIZE   1528
 #define ENET_TX_BUFF_SIZE   1528
 

@@ -19,6 +19,7 @@
 ############################################################################
 
 include common/Make.defs
+include chip/Make.config
 include chip/hpm_sdk/Make.defs
 
 # Specify our ASM code within this directory to be included

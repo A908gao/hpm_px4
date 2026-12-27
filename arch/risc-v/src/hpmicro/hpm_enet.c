@@ -67,7 +67,11 @@
 #  if defined(CONFIG_HPM_ENET_RGMII) && CONFIG_HPM_ENET_RGMII
 #    include "hpm_rtl8211.h"
 #  elif defined(CONFIG_HPM_ENET_RMII) && CONFIG_HPM_ENET_RMII
-#    include "hpm_rtl8201.h"
+#    if defined(CONFIG_ENET_PHY_LAN8742) && CONFIG_ENET_PHY_LAN8742
+#      include "hpm_lan8742.h"
+#    else
+#      include "hpm_rtl8201.h"
+#    endif
 #  endif
 #endif
 
@@ -284,7 +288,11 @@ static void hpm_link_read_and_notify(struct hpm_enet_mac_s *priv)
 #if defined(CONFIG_HPM_ENET_RGMII) && CONFIG_HPM_ENET_RGMII
   rtl8211_get_phy_status(priv->base, RTL8211_ADDR, &st);
 #elif defined(CONFIG_HPM_ENET_RMII) && CONFIG_HPM_ENET_RMII
+#if defined(CONFIG_ENET_PHY_LAN8742) && CONFIG_ENET_PHY_LAN8742
+  lan8742_get_phy_status(priv->base, LAN8742_ADDR, &st);
+#else
   rtl8201_get_phy_status(priv->base, RTL8201_ADDR, &st);
+#endif
 #endif
 
   up = (st.enet_phy_link == enet_phy_link_up);
@@ -662,7 +670,11 @@ static int hpm_enet_ioctl(struct net_driver_s *dev, int cmd,
           req->phy_id = RTL8211_ADDR;
           ret = OK;
 #elif defined(CONFIG_HPM_ENET_RMII) && CONFIG_HPM_ENET_RMII
+#if defined(CONFIG_ENET_PHY_LAN8742) && CONFIG_ENET_PHY_LAN8742
+          req->phy_id = LAN8742_ADDR;
+#else
           req->phy_id = RTL8201_ADDR;
+#endif
           ret = OK;
 #else
           ret = -ENOTSUP;
@@ -705,9 +717,13 @@ static int hpm_enet_ioctl(struct net_driver_s *dev, int cmd,
 #elif defined(CONFIG_HPM_ENET_RMII) && CONFIG_HPM_ENET_RMII
           if (req->reg_num == MII_MSR)
             {
+#if defined(CONFIG_ENET_PHY_LAN8742) && CONFIG_ENET_PHY_LAN8742
+              req->val_out = enet_read_phy(base, addr, MII_MSR);
+#else
               enet_write_phy(base, addr, RTL8201_PAGESEL, 0);
               (void)enet_read_phy(base, addr, RTL8201_BMSR);
               req->val_out = enet_read_phy(base, addr, RTL8201_BMSR);
+#endif
             }
           else
             {
@@ -1204,7 +1220,11 @@ static hpm_stat_t hpm_enet_init(struct hpm_enet_mac_s *priv)
     #if defined(CONFIG_HPM_ENET_RGMII) && CONFIG_HPM_ENET_RGMII
         rtl8211_config_t phy_config;
     #elif defined(CONFIG_HPM_ENET_RMII) && CONFIG_HPM_ENET_RMII
+#if defined(CONFIG_ENET_PHY_LAN8742) && CONFIG_ENET_PHY_LAN8742
+        lan8742_config_t phy_config;
+#else
         rtl8201_config_t phy_config;
+#endif
     #endif
 
     /* Initialize td, rd and the corresponding buffers */
@@ -1295,6 +1315,16 @@ static hpm_stat_t hpm_enet_init(struct hpm_enet_mac_s *priv)
 #elif defined(CONFIG_HPM_ENET_RMII) && CONFIG_HPM_ENET_RMII
     if (cold_phy_reset)
       {
+#if defined(CONFIG_ENET_PHY_LAN8742) && CONFIG_ENET_PHY_LAN8742
+        lan8742_reset(priv->base, LAN8742_ADDR);
+        lan8742_basic_mode_default_config(priv->base, &phy_config);
+
+        if (lan8742_basic_mode_init(priv->base, LAN8742_ADDR, &phy_config) != true)
+          {
+            hpm_enet_err("Enet phy init failed\n");
+            return status_fail;
+          }
+#else
         rtl8201_reset(priv->base, RTL8201_ADDR);
         rtl8201_basic_mode_default_config(priv->base, &phy_config);
         phy_config.media_interface  = ENET_INF_TYPE;
@@ -1305,12 +1335,17 @@ static hpm_stat_t hpm_enet_init(struct hpm_enet_mac_s *priv)
             hpm_enet_err("Enet phy init failed\n");
             return status_fail;
           }
+#endif
 
         hpm_enet_info("Enet phy init passed\n");
       }
     else
       {
+#if defined(CONFIG_ENET_PHY_LAN8742) && CONFIG_ENET_PHY_LAN8742
+        lan8742_get_phy_status(priv->base, LAN8742_ADDR, &st);
+#else
         rtl8201_get_phy_status(priv->base, RTL8201_ADDR, &st);
+#endif
         if (st.enet_phy_link == (uint8_t)enet_phy_link_up)
           {
             hpm_mac_sync_phy_line(priv->base, &st);
@@ -1346,7 +1381,11 @@ static hpm_stat_t hpm_enet_ifup_resume_only(struct hpm_enet_mac_s *priv)
       hpm_mac_sync_phy_line(priv->base, &st);
     }
 #elif defined(CONFIG_HPM_ENET_RMII) && CONFIG_HPM_ENET_RMII
+#if defined(CONFIG_ENET_PHY_LAN8742) && CONFIG_ENET_PHY_LAN8742
+  lan8742_get_phy_status(priv->base, LAN8742_ADDR, &st);
+#else
   rtl8201_get_phy_status(priv->base, RTL8201_ADDR, &st);
+#endif
   if (st.enet_phy_link == (uint8_t)enet_phy_link_up)
     {
       hpm_mac_sync_phy_line(priv->base, &st);

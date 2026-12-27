@@ -58,8 +58,11 @@
 #define HPM_SDMMC_CLK_SDR50                 (100000000UL)
 #define HPM_SDMMC_CLK_SDR104_HS200_HS400    (200000000UL)
 
-#define HPM_SDMMC_CMDTIMEOUT (100000)
-#define HPM_SDMMC_LONGTIMEOUT (0x7fffffff)
+#define HPM_SDMMC_CMD_TIMEOUT_TICKS MSEC2TICK(100)
+#define HPM_SDMMC_DATA_FLAGS (SDXC_INT_STAT_XFER_COMPLETE_MASK | \
+                              SDXC_INT_STAT_DMA_INTERRUPT_MASK | \
+                              SDXC_INT_STAT_BUF_RD_READY_MASK | \
+                              SDXC_INT_STAT_BUF_WR_READY_MASK)
 
 #define HPM_SDMMC_DMA_MODE_NONE (0)
 #define HPM_SDMMC_DMA_MODE_ADMA2 (2)
@@ -423,14 +426,12 @@ static void hpm_sdmmc_config_wait_ints(struct hpm_sdmmc_dev_s *priv, uint32_t wa
                                        sdio_eventset_t waitevents,
                                        sdio_eventset_t wakeupevents)
 {
-    irqstate_t flags;
+    irqstate_t flags = enter_critical_section();
 
+    sdxc_enable_interrupt_signal(priv->base, priv->waitmask, false);
     priv->waitevents = waitevents;
     priv->wakeupevents = wakeupevents;
     priv->waitmask = waitmask;
-
-    flags = enter_critical_section();
-
     sdxc_enable_interrupt_signal(priv->base, priv->waitmask, true);
 
     leave_critical_section(flags);
@@ -453,12 +454,10 @@ static void hpm_sdmmc_endxfer(struct hpm_sdmmc_dev_s *priv, sdio_eventset_t wake
     /* Disable all transfer related interrupts */
     sdxc_enable_interrupt_signal(priv->base, ~0U, false);
 
-    if ((wakeupevents & ~SDIOWAIT_TRANSFERDONE) != 0)
-    {
-        /* FIXME */
-    }
-    /* Clear pending interrupts */
-    sdxc_clear_interrupt_status(priv->base, SDXC_STS_ALL_FLAGS);
+    /* INT_STAT is write-one-to-clear.  A fast transfer can finish before
+     * waitresponse runs.  Leave CMD_COMPLETE and errors for the caller.
+     */
+    sdxc_clear_interrupt_status(priv->base, HPM_SDMMC_DATA_FLAGS);
 
     /* Mark the transfer as finished */
     priv->remaining = 0;
@@ -507,7 +506,7 @@ static void hpm_sdmmc_event_timeout(wdparm_t arg)
         hpm_sdmmc_endwait(priv, SDIOWAIT_TIMEOUT |
                                     (priv->waitevents & SDIOWAIT_WRCOMPLETE));
 #else
-        hpm_sdmmc_endwait(priv, SDIOWAIT_TIMEOUT);
+        hpm_sdmmc_endxfer(priv, SDIOWAIT_TIMEOUT);
 #endif
         mcerr("Timeout: remaining: %zu\n", priv->remaining);
     }
@@ -935,42 +934,44 @@ static void hpm_sdmmc_recvfifo(struct hpm_sdmmc_dev_s *priv)
 static int hpm_sdmmc_interrupt(int irq, void *context, void *arg)
 {
     struct hpm_sdmmc_dev_s *priv = (struct hpm_sdmmc_dev_s *)arg;
-    uint32_t mask;
-    do {
-        mask = sdxc_get_interrupt_status(priv->base) & ~SDXC_INT_STAT_CARD_INTERRUPT_MASK;
-        if ((mask & SDXC_INT_STAT_BUF_RD_READY_MASK) != 0U)
-        {
-            hpm_sdmmc_recvfifo(priv);
-            if (priv->remaining < 1)
-            {
-                hpm_sdmmc_endxfer(priv, SDIOWAIT_TRANSFERDONE);
-                break;
-            }
-        }
-        if ((mask & SDXC_INT_STAT_BUF_WR_READY_MASK) != 0U)
-        {
-            hpm_sdmmc_sendfifo(priv);
-            if (priv->remaining < 1)
-            {
-                hpm_sdmmc_endxfer(priv, SDIOWAIT_TRANSFERDONE);
-                break;
-            }
-        }
+    uint32_t status = sdxc_get_interrupt_status(priv->base);
+    uint32_t pending = status & priv->base->INT_SIGNAL_EN;
 
-        if ((mask & SDXC_INT_STAT_DMA_INTERRUPT_MASK) != 0U)
-        {
-            hpm_sdmmc_endxfer(priv, SDIOWAIT_TRANSFERDONE);
-            break;
-        }
-        if ((mask & SDXC_STS_ERROR) != 0)
-        {
-            priv->remaining = 0;
-            hpm_sdmmc_endxfer(priv, SDIOWAIT_ERROR);
-            break;
-        }
+    if ((pending & SDXC_INT_STAT_CARD_INSERTION_MASK) != 0)
+    {
+        sdxc_clear_interrupt_status(priv->base, SDXC_INT_STAT_CARD_INSERTION_MASK);
+    }
 
-        sdxc_clear_interrupt_status(priv->base, mask);
-    } while(mask != 0);
+    if ((status & SDXC_STS_ERROR) != 0 && priv->waitevents != 0)
+    {
+        hpm_sdmmc_endxfer(priv, SDIOWAIT_ERROR);
+        return OK;
+    }
+
+    if ((pending & SDXC_INT_STAT_CMD_COMPLETE_MASK) != 0)
+    {
+        hpm_sdmmc_endwait(priv, priv->waitevents & (SDIOWAIT_CMDDONE | SDIOWAIT_RESPONSEDONE));
+    }
+
+    if ((pending & SDXC_INT_STAT_BUF_RD_READY_MASK) != 0)
+    {
+        sdxc_clear_interrupt_status(priv->base, SDXC_INT_STAT_BUF_RD_READY_MASK);
+        hpm_sdmmc_recvfifo(priv);
+    }
+
+    if ((pending & SDXC_INT_STAT_BUF_WR_READY_MASK) != 0)
+    {
+        sdxc_clear_interrupt_status(priv->base, SDXC_INT_STAT_BUF_WR_READY_MASK);
+        hpm_sdmmc_sendfifo(priv);
+    }
+
+    /* ADMA descriptor completion alone does not guarantee that the card
+     * has finished the transfer.  Wait for the controller's final event.
+     */
+    if ((pending & SDXC_INT_STAT_XFER_COMPLETE_MASK) != 0)
+    {
+        hpm_sdmmc_endxfer(priv, SDIOWAIT_TRANSFERDONE);
+    }
 
     return 0;
 }
@@ -1122,59 +1123,59 @@ static int hpm_sdmmc_sendsetup(FAR struct sdio_dev_s *dev, FAR const uint8_t *bu
 static int hpm_sdmmc_cancel(FAR struct sdio_dev_s *dev)
 {
     struct hpm_sdmmc_dev_s *priv = (struct hpm_sdmmc_dev_s *)dev;
+    irqstate_t flags = enter_critical_section();
 
-    /* Cancel any watchdog timeout */
-
+    sdxc_enable_interrupt_signal(priv->base, ~0U, false);
     wd_cancel(&priv->waitwdog);
-
-    /* Mark no transfer in progress */
-
+    hpm_sdmmc_config_wait_ints(priv, 0, 0, 0);
+    nxsem_reset(&priv->waitsem, 0);
     priv->remaining = 0;
+    priv->dma_mode = HPM_SDMMC_DMA_MODE_NONE;
+    leave_critical_section(flags);
+
+    sdxc_reset(priv->base, sdxc_reset_data_line, 0xffff);
+    sdxc_clear_interrupt_status(priv->base, HPM_SDMMC_DATA_FLAGS | SDXC_STS_DATA_ERR);
+    if (priv->need_free_buf)
+    {
+        free(priv->buffer);
+        priv->need_free_buf = false;
+        priv->need_copy_data = false;
+    }
     return OK;
 }
 
 static int hpm_sdmmc_waitresponse(FAR struct sdio_dev_s *dev, uint32_t cmd)
 {
-    int ret = OK;
     struct hpm_sdmmc_dev_s *priv = (struct hpm_sdmmc_dev_s *)dev;
+    clock_t start = clock_systime_ticks();
 
-    int32_t timeout = HPM_SDMMC_CMDTIMEOUT;
-    uint32_t events = SDXC_INT_STAT_CMD_COMPLETE_MASK;
-    switch (cmd & MMCSD_RESPONSE_MASK)
+    for (;;)
     {
-    case MMCSD_NO_RESPONSE:
-        break;
-    case MMCSD_R1_RESPONSE:
-    case MMCSD_R1B_RESPONSE:
-    case MMCSD_R2_RESPONSE:
-    case MMCSD_R4_RESPONSE:
-    case MMCSD_R5_RESPONSE:
-    case MMCSD_R6_RESPONSE:
-        timeout = HPM_SDMMC_LONGTIMEOUT;
-        break;
-    case MMCSD_R3_RESPONSE:
-        timeout = HPM_SDMMC_CMDTIMEOUT;
-    case MMCSD_R7_RESPONSE:
-        break;
-    }
-
-    uint32_t int_stat;
-    while (((int_stat = sdxc_get_interrupt_status(priv->base)) & events) == 0)
-    {
-        if ((int_stat & SDXC_STS_ERROR) != 0U)
+        uint32_t status = sdxc_get_interrupt_status(priv->base);
+        if ((status & SDXC_STS_ERROR) != 0)
         {
-            ret = ERROR;
-            break;
-        }
-        if (--timeout <= 0)
-        {
-            ret = -ETIMEDOUT;
-            break;
+            return (status & SDXC_INT_STAT_CMD_TOUT_ERR_MASK) ? -ETIMEDOUT : -EIO;
         }
 
-    }
+        if ((status & SDXC_INT_STAT_CMD_COMPLETE_MASK) != 0)
+        {
+            return OK;
+        }
 
-    return ret;
+        /* Poll short responses, then let lower priority work run. */
+        clock_t elapsed = clock_systime_ticks() - start;
+        if (elapsed >= HPM_SDMMC_CMD_TIMEOUT_TICKS)
+        {
+            sdxc_reset(priv->base, sdxc_reset_cmd_line, 0xffff);
+            sdxc_clear_interrupt_status(priv->base, SDXC_STS_CMD_FLAGS);
+            return -ETIMEDOUT;
+        }
+
+        if (elapsed > 0)
+        {
+            nxsig_usleep(USEC_PER_TICK);
+        }
+    }
 }
 
 static hpm_stat_t hpm_sdmmc_receive_response(SDXC_Type *base, sdxc_command_t *cmd)
@@ -1182,9 +1183,14 @@ static hpm_stat_t hpm_sdmmc_receive_response(SDXC_Type *base, sdxc_command_t *cm
     hpm_stat_t status = sdxc_parse_interrupt_status(base);
     if (status == status_success)
     {
-        sdxc_command_t *sdxc_cmd = cmd;
+        /* Some MMCSD paths call recv_r1 even after waitresponse failed. */
+        if ((sdxc_get_interrupt_status(base) & SDXC_INT_STAT_CMD_COMPLETE_MASK) == 0)
+        {
+            return status_sdxc_cmd_timeout_error;
+        }
+
+        status = sdxc_receive_cmd_response(base, cmd);
         sdxc_clear_interrupt_status(base, SDXC_INT_STAT_CMD_COMPLETE_MASK);
-        status = sdxc_receive_cmd_response(base, sdxc_cmd);
     }
     else
     {
@@ -1277,12 +1283,12 @@ static int hpm_sdmmc_recv_r7(FAR struct sdio_dev_s *dev, uint32_t cmd, uint32_t 
 /* Event/Callback support */
 static void hpm_sdmmc_waitenable(FAR struct sdio_dev_s *dev, sdio_eventset_t eventset, uint32_t timeout)
 {
-    /*FIXME*/
     struct hpm_sdmmc_dev_s *priv = (struct hpm_sdmmc_dev_s *)dev;
     uint32_t waitmask = 0;
     DEBUGASSERT(priv != NULL);
 
-    /* Disable event-related interrupts */
+    /* Publish the event mask and arm its watchdog as one operation. */
+    irqstate_t flags = enter_critical_section();
     hpm_sdmmc_config_wait_ints(priv, 0, 0, 0);
 
 #if defined(CONFIG_MMCSD_SDIOWAIT_WRCOMPLETE)
@@ -1296,11 +1302,7 @@ static void hpm_sdmmc_waitenable(FAR struct sdio_dev_s *dev, sdio_eventset_t eve
     else
 #endif
     {
-        if ((eventset & SDIOWAIT_CMDDONE) != 0)
-        {
-            waitmask |= SDXC_INT_STAT_CMD_COMPLETE_MASK;
-        }
-        if ((eventset & SDIOWAIT_RESPONSEDONE) != 0)
+        if ((eventset & (SDIOWAIT_CMDDONE | SDIOWAIT_RESPONSEDONE)) != 0)
         {
             waitmask |= SDXC_INT_STAT_CMD_COMPLETE_MASK;
         }
@@ -1308,9 +1310,13 @@ static void hpm_sdmmc_waitenable(FAR struct sdio_dev_s *dev, sdio_eventset_t eve
         {
             waitmask |= SDXC_INT_STAT_XFER_COMPLETE_MASK;
         }
-        sdxc_enable_interrupt_signal(priv->base, waitmask, true);
+        if ((eventset & SDIOWAIT_ERROR) != 0)
+        {
+            waitmask |= SDXC_STS_DATA_ERR;
+        }
     }
-    hpm_sdmmc_config_wait_ints(priv, waitmask, eventset, true);
+    sdxc_clear_interrupt_status(priv->base, waitmask);
+    hpm_sdmmc_config_wait_ints(priv, waitmask, eventset, 0);
 
     /* Check if the timeout event is specified in the event set */
 
@@ -1325,7 +1331,8 @@ static void hpm_sdmmc_waitenable(FAR struct sdio_dev_s *dev, sdio_eventset_t eve
 
         if (!timeout)
         {
-            priv->wakeupevents = SDIOWAIT_TIMEOUT;
+            hpm_sdmmc_endxfer(priv, SDIOWAIT_TIMEOUT);
+            leave_critical_section(flags);
             return;
         }
 
@@ -1336,8 +1343,10 @@ static void hpm_sdmmc_waitenable(FAR struct sdio_dev_s *dev, sdio_eventset_t eve
         if (ret < OK)
         {
             mcerr("ERROR: wd_start failed: %d\n", ret);
+            hpm_sdmmc_endxfer(priv, SDIOWAIT_TIMEOUT);
         }
     }
+    leave_critical_section(flags);
 }
 
 static sdio_eventset_t hpm_sdmmc_eventwait(FAR struct sdio_dev_s *dev)
@@ -1422,6 +1431,12 @@ errout_with_waitints:
     leave_critical_section(flags);
 #endif
 
+    if ((wakeupevents & (SDIOWAIT_ERROR | SDIOWAIT_TIMEOUT)) != 0)
+    {
+        hpm_sdmmc_cancel(dev);
+        return wakeupevents;
+    }
+
     if ((wakeupevents & SDIOWAIT_TRANSFERDONE) != 0)
     {
         if (priv->need_copy_data)
@@ -1429,9 +1444,7 @@ errout_with_waitints:
             memcpy(priv->dst_buf, priv->buffer, priv->xfer_size);
             priv->need_copy_data = false;
         }
-    }
-    if (((wakeupevents & SDIOWAIT_TRANSFERDONE) != 0) || ((wakeupevents & SDIOWAIT_ERROR) != 0))
-    {
+
         if (priv->need_free_buf)
         {
             free(priv->buffer);

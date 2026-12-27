@@ -31,6 +31,27 @@ config ARCH_CHIP_HPM5361_SDK
 
 endchoice # HPMicro Chip Selection
 
+config HPM_CHIP_SERIES
+	string
+	default "HPM6700" if ARCH_CHIP_HPM6750_SDK
+	default "HPM6300" if ARCH_CHIP_HPM6360_SDK
+	default "HPM6200" if ARCH_CHIP_HPM6280_SDK
+	default "HPM5300" if ARCH_CHIP_HPM5361_SDK
+
+config HPM_CHIP_SELECT
+	string
+	default "HPM6750" if ARCH_CHIP_HPM6750_SDK
+	default "HPM6360" if ARCH_CHIP_HPM6360_SDK
+	default "HPM6280" if ARCH_CHIP_HPM6280_SDK
+	default "HPM5361" if ARCH_CHIP_HPM5361_SDK
+
+config HPM_BOARD_EXTERNAL
+	bool "Use board files outside the NuttX tree"
+	default n
+	---help---
+		Compile the SDK-facing board sources from the PX4 board directory
+		instead of arch/risc-v/src/hpmicro/hpm_sdk/boards.
+
 config HPM_ENABLE_FPU
 	bool "HPMICRO FPU Support"
 	default n
@@ -1925,11 +1946,15 @@ menuconfig HPM_ENET
 	    default n
 
 	config ENET_PHY_RTL8211
-	    bool
+	    bool "RTL8211 PHY"
 	    default n
 
 	config ENET_PHY_RTL8201
-	    bool
+	    bool "RTL8201 PHY"
+	    default n
+
+	config ENET_PHY_LAN8742
+	    bool "LAN8742 PHY"
 	    default n
 
 	choice HPM_ENET_MAC
@@ -1947,12 +1972,12 @@ menuconfig HPM_ENET
 		    (no MAC driver selection).
 
 	    config HPM_ENET0
-		bool "ENT0 (RGMII)"
+		bool "ENT0"
 		select HPM_ENET_DRV
 		select ENET_PHY
-		select ENET_PHY_RTL8211
 		---help---
-		    Enable HPM6750 Ethernet port 0 (RGMII, RTL8211 on typical boards).
+		    Enable HPM6750 Ethernet port 0. Select RGMII or RMII and the PHY
+		    from the board defconfig.
 
 	    config HPM_ENET1
 		bool "ENT1 (RMII)"
@@ -2034,8 +2059,37 @@ menuconfig HPM_ENET
 			config HPM_ENET_RGMII
 			bool "RGMII"
 
+			config HPM_ENET0_RMII
+			bool "RMII"
+
 		endchoice
+
+		config HPM_ENET_RMII
+			bool
+			default y if HPM_ENET1 || HPM_ENET0_RMII
 		# End Of PHY Mode Setting
+
+		config RMII_REFCLK
+		int
+		default 1
+		depends on HPM_ENET_RMII && RMII_REFCLK_INT
+
+		config RMII_REFCLK
+		int
+		default 0
+		depends on HPM_ENET_RMII && RMII_REFCLK_EXT
+
+		choice
+			prompt "Ref Clock"
+			default RMII_REFCLK_INT
+			depends on HPM_ENET_RMII
+
+			config RMII_REFCLK_INT
+			bool "Internal Refk"
+
+			config RMII_REFCLK_EXT
+			bool "External RefClk"
+		endchoice
 
 		# MAC Setting
 		config MAC_ADDR0
@@ -2073,37 +2127,9 @@ menuconfig HPM_ENET
 	menu "ENET1 device driver options"
 	depends on HPM_ENET1
 
-		choice
-			prompt "Interface Type"
-			default HPM_ENET_RMII
-
-			config HPM_ENET_RMII
-			bool "RMII"
-
-		endchoice
+		comment "RMII"
+		# ENET1 always uses RMII. Refclk symbols are shared with ENET0.
 		# End Of PHY Mode Setting
-
-		# REFClk Setting
-		config RMII_REFCLK
-		int
-		default 1
-		depends on RMII_REFCLK_INT
-
-		config RMII_REFCLK
-		int
-		default 0
-		depends on RMII_REFCLK_EXT
-
-		choice
-			prompt "Ref Clock"
-			default RMII_REFCLK_INT
-
-			config RMII_REFCLK_INT
-			bool "Internal Refk"
-
-			config RMII_REFCLK_EXT
-			bool "External RefClk"
-		endchoice
 		# End Of REFClk Setting
 
 		# MAC Setting

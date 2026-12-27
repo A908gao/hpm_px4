@@ -256,8 +256,8 @@ static struct hpmcan_dev_s g_can1priv         =
 
 #endif
 
-  .can_config.disable_re_transmission_for_ptb = false,
-  .can_config.disable_re_transmission_for_stb = false,
+  .can_config.disable_ptb_retransmission      = false,
+  .can_config.disable_stb_retransmission      = false,
   .can_config.enable_self_ack                 = false,
   .can_config.enable_tx_buffer_priority_mode  = false,
   .can_config.enable_tdc                      = false,
@@ -334,8 +334,8 @@ static struct hpmcan_dev_s g_can2priv         =
 
 #endif
 
-  .can_config.disable_re_transmission_for_ptb = false,
-  .can_config.disable_re_transmission_for_stb = false,
+  .can_config.disable_ptb_retransmission      = false,
+  .can_config.disable_stb_retransmission      = false,
   .can_config.enable_self_ack                 = false,
   .can_config.enable_tx_buffer_priority_mode  = false,
   .can_config.enable_tdc                      = false,
@@ -394,26 +394,26 @@ static struct hpmcan_dev_s g_can3priv         =
   .can_config.can_timing.num_sjw              = CONFIG_HPM_CAN3_NUM_SJW;
   .can_config.can_timing.prescaler            = CONFIG_HPM_CAN3_PRESCALER;
 #    ifdef CONFIG_CAN_FD
-  .can_config.canfd_timing.num_seg1           = CONFIG_HPM_CAN0_FD_NUM_SEG1;
-  .can_config.canfd_timing.num_seg2           = CONFIG_HPM_CAN0_FD_NUM_SEG2;
-  .can_config.canfd_timing.num_sjw            = CONFIG_HPM_CAN0_FD_NUM_SJW;
-  .can_config.canfd_timing.prescaler          = CONFIG_HPM_CAN0_FD_PRESCALER;
+  .can_config.canfd_timing.num_seg1           = CONFIG_HPM_CAN3_FD_NUM_SEG1;
+  .can_config.canfd_timing.num_seg2           = CONFIG_HPM_CAN3_FD_NUM_SEG2;
+  .can_config.canfd_timing.num_sjw            = CONFIG_HPM_CAN3_FD_NUM_SJW;
+  .can_config.canfd_timing.prescaler          = CONFIG_HPM_CAN3_FD_PRESCALER;
 #    endif
 #  else
-  .can_config.can20_samplepoint_min           = CONFIG_HPM_CAN0_MIN_SAMPLEPOINT,
-  .can_config.can20_samplepoint_max           = CONFIG_HPM_CAN0_MAX_SAMPLEPOINT,
-  .can_config.baudrate                        = CONFIG_HPM_CAN0_BAUDRATE,
+  .can_config.can20_samplepoint_min           = CONFIG_HPM_CAN3_MIN_SAMPLEPOINT,
+  .can_config.can20_samplepoint_max           = CONFIG_HPM_CAN3_MAX_SAMPLEPOINT,
+  .can_config.baudrate                        = CONFIG_HPM_CAN3_BAUDRATE,
 #  ifdef CONFIG_CAN_FD
-  .can_config.canfd_samplepoint_min           = CONFIG_HPM_CAN0_FD_MIN_SAMPLEPOINT,
-  .can_config.canfd_samplepoint_max           = CONFIG_HPM_CAN0_FD_MAX_SAMPLEPOINT,
+  .can_config.canfd_samplepoint_min           = CONFIG_HPM_CAN3_FD_MIN_SAMPLEPOINT,
+  .can_config.canfd_samplepoint_max           = CONFIG_HPM_CAN3_FD_MAX_SAMPLEPOINT,
   .can_config.enable_canfd                    = true,
-  .can_config.baudrate_fd                     = CONFIG_HPM_CAN0_FD_BAUDRATE,
+  .can_config.baudrate_fd                     = CONFIG_HPM_CAN3_FD_BAUDRATE,
 #  endif
 
 #endif
 
-  .can_config.disable_re_transmission_for_ptb = false,
-  .can_config.disable_re_transmission_for_stb = false,
+  .can_config.disable_ptb_retransmission      = false,
+  .can_config.disable_stb_retransmission      = false,
   .can_config.enable_self_ack                 = false,
   .can_config.enable_tx_buffer_priority_mode  = false,
   .can_config.enable_tdc                      = false,

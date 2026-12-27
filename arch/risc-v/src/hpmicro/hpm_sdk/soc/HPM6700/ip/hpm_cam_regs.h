@@ -9,6 +9,18 @@
 #ifndef HPM_CAM_H
 #define HPM_CAM_H
 
+/* NuttX termios.h defines CR1/CR2 as delay flags. Keep the register names. */
+#ifdef CR1
+#pragma push_macro("CR1")
+#undef CR1
+#define HPM_CAM_RESTORE_CR1
+#endif
+#ifdef CR2
+#pragma push_macro("CR2")
+#undef CR2
+#define HPM_CAM_RESTORE_CR2
+#endif
+
 typedef struct {
     __RW uint32_t CR1;                         /* 0x0: Control Register */
     __RW uint32_t INT_EN;                      /* 0x4: Interrupt Enable Register */
@@ -964,5 +976,14 @@ typedef struct {
 #define CAM_HISTOGRAM_FIFO_DATA254 (254UL)
 #define CAM_HISTOGRAM_FIFO_DATA255 (255UL)
 
+
+#ifdef HPM_CAM_RESTORE_CR1
+#pragma pop_macro("CR1")
+#undef HPM_CAM_RESTORE_CR1
+#endif
+#ifdef HPM_CAM_RESTORE_CR2
+#pragma pop_macro("CR2")
+#undef HPM_CAM_RESTORE_CR2
+#endif
 
 #endif /* HPM_CAM_H */
