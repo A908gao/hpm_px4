@@ -1,11 +1,24 @@
 #!/bin/sh
 #
-# PX4 FMUv6X specific board sensors init
+# PX4 FMU v6X HPM board sensors init
 #------------------------------------------------------------------------------
 board_adc start
-icm20602 -R 6 -s start
-bmm350 -I -b 4 start
-bmp388 -I -b 4 -a 0x77 start
 
-# External compass on GPS1/I2C0 (the 3rd external bus): standard Holybro Pixhawk 4 or CUAV V5 GPS/compass puck (with lights, safety button, and buzzer)
-ist8310 -X -b 1 -R 10 start
+# ICM45686 on SPI2, CS PC20, 3200 Hz. The sample interval comes from the ODR.
+# The PX4 driver already converts the chip frame (+Y left, +Z up) to FRD.
+# ROTATION_PITCH_180 then matches the board yaw used by ArduPilot.
+icm45686 -s -b 2 -R 12 start
+
+# ICP201xx barometer on I2C2, address 0x63. The first boot probe can miss the device.
+usleep 200000
+if ! icp201xx -I -b 3 -a 0x63 -q start
+then
+	usleep 200000
+	icp201xx -I -b 3 -a 0x63 start
+fi
+
+# rc.sensors normally probes the external IIS2MDC on GPS1 I2C0.
+if ! param compare SENS_EXT_I2C_PRB 1
+then
+	iis2mdc -X -b 1 -R 0 start
+fi

@@ -36,86 +36,53 @@
 
 #include <nuttx/spi/spi.h>
 #include <px4_platform_common/px4_manifest.h>
-#include <px4_arch/enet_manifest.h>
 
 #if defined(CONFIG_MTD)
-//                                                              KiB BS    nB
-// static const px4_mft_device_t qspi_flash = {             // FM25V02A on FMUM native: 32K X 8, emulated as (1024 Blocks of 32)
-// 	.bus_type = px4_mft_device_t::FLEXSPI,
-// 	.devid    = SPIDEV_FLASH(0)
-// };
-static const px4_mft_device_t spi2 = {             // FM25V02A on FMUM native: 32K X 8, emulated as (1024 Blocks of 32)
+
+// One 32 KiB SPI FRAM. Keep the original parameter BSON at offset zero.
+static constexpr uint32_t fram_bytes = 32 * 1024;
+static constexpr uint32_t block_bytes = 1U << CONFIG_RAMTRON_EMULATE_PAGE_SHIFT;
+static constexpr uint32_t erase_bytes = 1U << CONFIG_RAMTRON_EMULATE_SECTOR_SHIFT;
+static constexpr uint32_t params_bytes = 24 * 1024;
+static constexpr uint32_t net_bytes = 256;
+static constexpr uint32_t caldata_bytes = fram_bytes - params_bytes - net_bytes;
+
+static_assert(params_bytes + net_bytes < fram_bytes, "No room for calibration data");
+static_assert(erase_bytes % block_bytes == 0 && params_bytes % erase_bytes == 0
+	      && caldata_bytes % erase_bytes == 0 && net_bytes % erase_bytes == 0,
+	      "FRAM partitions must align to erase blocks");
+
+static const px4_mft_device_t spi0 = {
 	.bus_type = px4_mft_device_t::SPI,
 	.devid    = SPIDEV_FLASH(0)
 };
-static const px4_mft_device_t i2c0 = {             // 24LC64T on Base  8K 32 X 256
-	.bus_type = px4_mft_device_t::I2C,
-	.devid    = PX4_MK_I2C_DEVID(PX4_BUS_NUMBER_TO_PX4(0), 0x50)
-};
-static const px4_mft_device_t i2c3 = {             // 24LC64T on IMU   8K 32 X 256
-	.bus_type =  px4_mft_device_t::I2C,
-	.devid    =  PX4_MK_I2C_DEVID(PX4_BUS_NUMBER_TO_PX4(3), 0x50)
-};
-
 
 static const px4_mtd_entry_t fmum_fram = {
-	.device = &spi2,
-	.npart = 1,
+	.device = &spi0,
+	.npart = 3,
 	.partd = {
 		{
 			.type = MTD_PARAMETERS,
 			.path = "/fs/mtd_params",
-			.nblocks = (32768 / (1 << CONFIG_RAMTRON_EMULATE_SECTOR_SHIFT))
-		}
-	},
-};
-
-static const px4_mtd_entry_t base_eeprom = {
-	.device = &i2c0,
-	.npart = 2,
-	.partd = {
+			.nblocks = params_bytes / block_bytes
+		},
 		{
-			.type = MTD_MFT_VER,
-			.path = "/fs/mtd_mft_ver",
-			.nblocks = 248
+			.type = MTD_CALDATA,
+			.path = "/fs/mtd_caldata",
+			.nblocks = caldata_bytes / block_bytes
 		},
 		{
 			.type = MTD_NET,
 			.path = "/fs/mtd_net",
-			.nblocks = 8 // 256 = 32 * 8
-
-		}
-	},
-};
-
-static const px4_mtd_entry_t imu_eeprom = {
-	.device = &i2c3,
-	.npart = 3,
-	.partd = {
-		{
-			.type = MTD_CALDATA,
-			.path = "/fs/mtd_caldata",
-			.nblocks = 240
-		},
-		{
-			.type = MTD_MFT_REV,
-			.path = "/fs/mtd_mft_rev",
-			.nblocks = 8
-		},
-		{
-			.type = MTD_ID,
-			.path = "/fs/mtd_id",
-			.nblocks = 8 // 256 = 32 * 8
+			.nblocks = net_bytes / block_bytes
 		}
 	},
 };
 
 static const px4_mtd_manifest_t board_mtd_config = {
-	.nconfigs   = 3,
+	.nconfigs   = 1,
 	.entries = {
-		&fmum_fram,
-		&base_eeprom,
-		&imu_eeprom
+		&fmum_fram
 	}
 };
 
@@ -127,9 +94,7 @@ static const px4_mft_entry_s mtd_mft = {
 static const px4_mft_entry_s mft_mft = {
 	.type = MFT,
 #ifdef BOARD_HAS_HW_SPLIT_VERSIONING
-	.pmft = (void *)system_query_manifest,
-#elif defined(CONFIG_BOARD_ETHERNET) && defined(CONFIG_HPM_ENET_DRV)
-	.pmft = (void *)hpm_query_manifest,
+	.pmft = (void *)system_query_manifest ,//system_query_manifest,待完善
 #else
 	.pmft = (void *)NULL,
 #endif

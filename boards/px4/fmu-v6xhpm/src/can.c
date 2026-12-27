@@ -34,35 +34,30 @@
 /**
  * @file can.c
  *
- * Board-specific can functions.
+ * FMU V6X HPM CAN pin mux. MCU CAN0 is not routed.
  */
 
-/************************************************************************************
- * Included Files
- ************************************************************************************/
 #include <px4_platform_common/px4_config.h>
 
 #include <sys/types.h>
 #include <stdint.h>
 #include <stdbool.h>
-#include <debug.h>
-#include "hpm_gpio_drv.h"
+
 #include "hpm_iomux.h"
+#include "hpm_soc.h"
 
 int hpm_init_can_pins(int port)
 {
-	if (port == 0) {
-		HPM_IOC->PAD[IOC_PAD_PD14].FUNC_CTL = IOC_PD14_FUNC_CTL_CAN0_TXD;
-		HPM_IOC->PAD[IOC_PAD_PD11].FUNC_CTL = IOC_PD11_FUNC_CTL_CAN0_RXD;
-	} else if (port == 1) {
-		HPM_IOC->PAD[IOC_PAD_PE31].FUNC_CTL = IOC_PE31_FUNC_CTL_CAN1_TXD;
-		HPM_IOC->PAD[IOC_PAD_PE30].FUNC_CTL = IOC_PE30_FUNC_CTL_CAN1_RXD;
+	if (port == 1) {
+		HPM_IOC->PAD[IOC_PAD_PA19].FUNC_CTL = IOC_PA19_FUNC_CTL_CAN1_RXD;
+		HPM_IOC->PAD[IOC_PAD_PA20].FUNC_CTL = IOC_PA20_FUNC_CTL_CAN1_TXD;
 	} else if (port == 2) {
-		HPM_IOC->PAD[IOC_PAD_PD20].FUNC_CTL = IOC_PD20_FUNC_CTL_CAN2_TXD;
-		HPM_IOC->PAD[IOC_PAD_PD25].FUNC_CTL = IOC_PD25_FUNC_CTL_CAN2_RXD;
-	} else if(port == 3) {
-		HPM_IOC->PAD[IOC_PAD_PE26].FUNC_CTL = IOC_PE26_FUNC_CTL_CAN3_TXD;
-		HPM_IOC->PAD[IOC_PAD_PE29].FUNC_CTL = IOC_PE29_FUNC_CTL_CAN3_RXD;
+		HPM_IOC->PAD[IOC_PAD_PA24].FUNC_CTL = IOC_PA24_FUNC_CTL_CAN2_RXD;
+		HPM_IOC->PAD[IOC_PAD_PA25].FUNC_CTL = IOC_PA25_FUNC_CTL_CAN2_TXD;
+	} else if (port == 3) {
+		HPM_IOC->PAD[IOC_PAD_PA29].FUNC_CTL = IOC_PA29_FUNC_CTL_CAN3_RXD;
+		HPM_IOC->PAD[IOC_PAD_PA30].FUNC_CTL = IOC_PA30_FUNC_CTL_CAN3_TXD;
 	}
+
 	return 0;
 }

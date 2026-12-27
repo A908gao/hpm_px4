@@ -393,6 +393,12 @@ int GPS::callback(GPSCallbackType type, void *data1, int data2, void *user)
 {
 	GPS *gps = (GPS *)user;
 
+	// Autobaud can outlast the module stop timeout when the receiver is
+	// silent. Let the current ACK wait finish, but don't start another one.
+	if (gps->should_exit() && (type == GPSCallbackType::writeDeviceData || type == GPSCallbackType::setBaudrate)) {
+		return -1;
+	}
+
 	timespec rtc_system_time;
 
 	switch (type) {

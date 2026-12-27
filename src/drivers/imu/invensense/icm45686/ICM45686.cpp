@@ -33,6 +33,8 @@
 
 #include "ICM45686.hpp"
 
+#include <px4_platform_common/log.h>
+
 using namespace time_literals;
 
 static constexpr int16_t combine(uint8_t msb, uint8_t lsb)
@@ -69,15 +71,14 @@ ICM45686::ICM45686(const I2CSPIDriverConfig &config) :
 	_px4_accel(get_device_id(), config.rotation),
 	_px4_gyro(get_device_id(), config.rotation)
 {
+	// The accel and gyro run at 3200 Hz. CLKIN previously left every FIFO
+	// timestamp at 0, so the sample interval is taken from the configured ODR.
 	if (config.custom1 != 0) {
-		_enable_clock_input = true;
-		_input_clock_freq = config.custom1;
-		// TODO: this is not tested
-		ConfigureCLKIN();
-
-	} else {
-		_enable_clock_input = false;
+		PX4_WARN("ignoring CLKIN %d Hz: ICM45686 FIFO interval uses the 3200 Hz ODR", config.custom1);
 	}
+
+	_enable_clock_input = false;
+	_input_clock_freq = 0.f;
 
 	ConfigureSampleRate(_px4_gyro.get_max_rate_hz());
 }
@@ -121,6 +122,7 @@ void ICM45686::print_status()
 	I2CSPIDriverBase::print_status();
 
 	PX4_INFO("FIFO empty interval: %d us (%.1f Hz)", _fifo_empty_interval_us, 1e6 / _fifo_empty_interval_us);
+	PX4_INFO("ODR: %.0f Hz", (double)GYRO_RATE);
 	PX4_INFO("Clock input: %s", _enable_clock_input ? "enabled" : "disabled");
 
 	perf_print_counter(_bad_register_perf);

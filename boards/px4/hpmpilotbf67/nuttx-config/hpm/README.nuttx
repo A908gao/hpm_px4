@@ -1,0 +1,38 @@
+HPM low-level board support
+===========================
+
+These board/pinmux sources now belong to the PX4 board directory.
+Hardware initialization and pin assignments are unchanged; linker-provided
+bounds are declared at file scope for PX4's strict C checks.
+
+The board defconfig selects HPM_BOARD_EXTERNAL. The shared HPM CMake helper
+provides SDK includes from NuttX SoC configuration, and
+px4_hpm_add_board_sources(drivers_board) compiles these C implementations.
+Early NuttX startup calls resolve their callbacks from the final firmware.
+The HPM architecture Make configuration only supplies external board includes;
+it does not duplicate board objects in libarch. No board scripts/Make.defs
+or SDK-style CMakeLists.txt is needed.
+
+PX4 CMake tracks board C/header dependencies. The HPM helper also tracks board
+headers consumed by NuttX chip drivers so both sides refresh on changes.
+
+Maintained interface
+--------------------
+
+board.c/board.h and pinmux.c/pinmux.h contain the callbacks used by NuttX,
+PX4 and the SDK components built by NuttX, plus their local dependencies.
+Unused SDK example helpers, pin assignments and declarations have been
+removed. LCD, audio, camera and demo timer/LED setup are not board APIs here.
+
+SPI, I2C, CAN and PWM pin configuration follows the existing PX4 board and
+architecture paths using px4_arch_configgpio(), which maps to
+hpm_config_gpio(). Do not add a parallel SDK example pin initialization path.
+Retain the low-level startup/clock/PMP/console callbacks and the UART, USB,
+ADC, SDXC or PHY callbacks actually provided for this board. External RAM
+startup hooks and their FEMC/pin dependencies must remain available when
+INIT_EXT_RAM_FOR_DATA is selected. Flash configuration and UF2 signature
+sections are part of the boot interface.
+
+When adding a peripheral, define its PX4 pins in the board configuration and
+use the PX4 initialization path. Add a low-level board callback only when a
+NuttX or SDK driver requires it; keep declarations and dependencies together.

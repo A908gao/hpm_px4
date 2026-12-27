@@ -34,6 +34,7 @@
 px4_add_library(drivers_board
 	init.c
 	i2c.cpp
+	led.c
 	mtd.cpp
 	spi.cpp
 	timer_config.cpp
@@ -45,6 +46,15 @@ px4_add_library(drivers_board
 )
 
 px4_hpm_add_board_sources(drivers_board)
+
+px4_add_module(
+	MODULE drivers__rgbled_gpio
+	MAIN rgbled_gpio
+	SRCS
+		rgbled_gpio.cpp
+	DEPENDS
+		led
+)
 
 target_link_libraries(drivers_board
 	PRIVATE

@@ -38,6 +38,7 @@
 #include <lib/tinybson/tinybson.h>
 #include <libgen.h>
 
+#include <errno.h>
 #include <fcntl.h>
 
 static void print_usage(const char *reason = nullptr, const char *command = nullptr)
@@ -137,8 +138,13 @@ extern "C" __EXPORT int bsondump_main(int argc, char *argv[])
 
 			} while (result > 0);
 
-			PX4_INFO("DECODED_SIZE:%" PRId32 " SAVED_SIZE:%" PRId32 "\n",
-				 decoder.total_decoded_size, decoder.total_document_size);
+			if (result == -ENODATA) {
+				PX4_INFO("%s is empty", file_name);
+
+			} else {
+				PX4_INFO("DECODED_SIZE:%" PRId32 " SAVED_SIZE:%" PRId32 "\n",
+					 decoder.total_decoded_size, decoder.total_document_size);
+			}
 		}
 
 		close(source_fd);

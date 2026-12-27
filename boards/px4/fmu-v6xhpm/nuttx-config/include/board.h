@@ -1,5 +1,5 @@
 /****************************************************************************
- * nuttx-configs/px4/fmu-v6xhpm/include/board.h
+ * nuttx-configs/px4/fmu-v6xhpm-siyi/include/board.h
  *
  * Licensed to the Apache Software Foundation (ASF) under one or more
  * contributor license agreements.  See the NOTICE file distributed with
@@ -18,8 +18,8 @@
  *
  ****************************************************************************/
 
-#ifndef __NUTTX_CONFIG_PX4_FMU_V6XHPM_INCLUDE_BOARD_H
-#define __NUTTX_CONFIG_PX4_FMU_V6XHPM_INCLUDE_BOARD_H
+#ifndef __NUTTX_CONFIG_PX4_FMU_V6XHPM_SIYI_INCLUDE_BOARD_H
+#define __NUTTX_CONFIG_PX4_FMU_V6XHPM_SIYI_INCLUDE_BOARD_H
 
 /****************************************************************************
  * Included Files
@@ -59,4 +59,4 @@ extern "C"
 }
 #endif
 #endif /* __ASSEMBLY__ */
-#endif /* __NUTTX_CONFIG_PX4_FMU_V6XHPM_INCLUDE_BOARD_H */
+#endif /* __NUTTX_CONFIG_PX4_FMU_V6XHPM_SIYI_INCLUDE_BOARD_H */

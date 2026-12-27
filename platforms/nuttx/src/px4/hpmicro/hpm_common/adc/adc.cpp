@@ -174,6 +174,15 @@ int px4_arch_adc_init(uint32_t base_address)
 		}
 	}
 #endif
+#if defined(BOARD_ADC1_CHANNELS)
+	if (base_address == SYSTEM_ADC_BASE && base_address != BOARD_ADC1_BASE) {
+		ret = init_adc(BOARD_ADC1_BASE);
+
+		if (ret != 0) {
+			return ret;
+		}
+	}
+#endif
 
 	configured_channels = 0;
 	initialized_base = base_address;
@@ -197,6 +206,11 @@ uint32_t px4_arch_adc_sample(uint32_t base_address, unsigned channel)
 #if defined(BOARD_ADC12_CHANNELS)
 	if (base_address == SYSTEM_ADC_BASE && (BOARD_ADC12_CHANNELS & channel_bit)) {
 		base_address = BOARD_ADC12_BASE;
+	}
+#endif
+#if defined(BOARD_ADC1_CHANNELS)
+	if (base_address == SYSTEM_ADC_BASE && (BOARD_ADC1_CHANNELS & channel_bit)) {
+		base_address = BOARD_ADC1_BASE;
 	}
 #endif
 

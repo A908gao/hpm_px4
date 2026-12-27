@@ -79,7 +79,6 @@
 #ifdef CONFIG_HPM_USBDEV
 #  include "hpm_usbdev.h"
 #endif
-#include "hpm_iomux.h"
 #include "hpm_gpio_drv.h"
 #include "hpm_trgm_drv.h"
 
@@ -99,6 +98,8 @@ __BEGIN_DECLS
 extern void led_init(void);
 extern void led_on(int led);
 extern void led_off(int led);
+extern void board_init_adc12_pins(void);
+extern void board_init_adc16_pins(void);
 
 extern uint8_t __vector_ram_start__[], __vector_ram_end__[], __vector_load_addr__[];
 extern uint8_t __bss_start__[], __bss_end__[];
@@ -245,10 +246,20 @@ hpm_boardinitialize(void)
 
  __EXPORT int board_app_initialize(uintptr_t arg)
 {
-	printf("\n\nHPMicro PX4\n");
+	printf("\n\nHPMicro FMU v6X HPM PX4\n");
 
+	px4_arch_configgpio(GPIO_SENSOR_POWER_EN1);
+	px4_arch_configgpio(GPIO_SENSOR_POWER_EN2);
+	px4_arch_configgpio(GPIO_SENSOR_POWER_EN3);
+	px4_arch_configgpio(GPIO_ETH_POWER_EN);
 	px4_arch_configgpio(GPIO_LED_SAFETY);
 	px4_arch_configgpio(GPIO_BTN_SAFETY);
+	px4_arch_configgpio(GPIO_LED_RED_OFF);
+	px4_arch_configgpio(GPIO_LED_GREEN_OFF);
+	px4_arch_configgpio(GPIO_LED_BLUE_OFF);
+	px4_arch_configgpio(GPIO_BUZZER);
+
+	board_init_adc12_pins();
 
 	px4_platform_init();
 
@@ -256,6 +267,7 @@ hpm_boardinitialize(void)
 	hpm_usbdev_initialize(CONFIG_HPM_USBDEV_INSTANCE);
 #endif
 
+	px4_arch_configgpio(GPIO_IMU_SEL);
 	hpm_spiinitialize();
 
 	px4_platform_configure();
@@ -267,26 +279,26 @@ hpm_boardinitialize(void)
 	}
 
 	/* initial LED state */
-	// drv_led_start();
+	drv_led_start();
 
-	// led_off(LED_RED);
-	// led_off(LED_GREEN);
-	// led_off(LED_BLUE);
+	led_off(LED_RED);
+	led_off(LED_GREEN);
+	led_off(LED_BLUE);
 #if defined(CONFIG_HPM_SDXC0) || defined(CONFIG_HPM_SDXC1)
 	hpm_sdioinitialize();
 #endif
 	return 0;
 }
 
-void rc_input_invert(bool invert)
-{
-    trgm_output_t config = { 0 };
+// void rc_input_invert(bool invert)
+// {
+//     trgm_output_t config = { 0 };
 
-    HPM_IOC->PAD[IOC_PAD_PD24].FUNC_CTL = IOC_PD24_FUNC_CTL_TRGM2_P_10;
-    HPM_IOC->PAD[IOC_PAD_PD25].FUNC_CTL = IOC_PD25_FUNC_CTL_TRGM2_P_08;
+//     HPM_IOC->PAD[IOC_PAD_PD24].FUNC_CTL = IOC_PD24_FUNC_CTL_TRGM2_P_10;
+//     HPM_IOC->PAD[IOC_PAD_PD25].FUNC_CTL = IOC_PD25_FUNC_CTL_TRGM2_P_08;
 
-    config.invert = invert;
-    config.input = HPM_TRGM2_INPUT_SRC_TRGM2_P10;
-    trgm_output_config(HPM_TRGM2, HPM_TRGM2_OUTPUT_SRC_TRGM2_P8, &config);
-    trgm_enable_io_output(HPM_TRGM2, 1 << 8);
-}
+//     config.invert = true;
+//     config.input = HPM_TRGM2_INPUT_SRC_TRGM2_P10;
+//     trgm_output_config(HPM_TRGM2, HPM_TRGM2_OUTPUT_SRC_TRGM2_P8, &config);
+//     trgm_enable_io_output(HPM_TRGM2, 1 << 8);
+// }

@@ -1,0 +1,14 @@
+#!/bin/sh
+#
+# board specific defaults
+#------------------------------------------------------------------------------
+
+param set-default BAT1_V_DIV 18.1
+param set-default BAT1_A_PER_V 36.0
+param set-default SYS_HAS_MAG 0
+param set-default CBRK_SUPPLY_CHK 894281
+
+param set-default PWM_MAIN_FUNC1 101
+param set-default PWM_MAIN_FUNC2 102
+param set-default PWM_MAIN_FUNC3 103
+param set-default PWM_MAIN_FUNC4 104

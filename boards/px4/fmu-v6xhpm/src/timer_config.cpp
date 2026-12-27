@@ -37,28 +37,35 @@
 #include <hpm_clock_drv.h>
 
 constexpr io_timers_t io_timers[MAX_IO_TIMERS] = {
-	initIOTimer(Timer::PWM0),
+	// initIOTimer(Timer::PWM0),
 	initIOTimer(Timer::PWM1),
 	// initIOTimer(Timer::PWM2),
-	// initIOTimer(Timer::PWM3),
+	initIOTimer(Timer::PWM3),
 };
 
 constexpr timer_io_channels_t timer_io_channels[MAX_TIMER_IO_CHANNELS] = {
-	initIOTimerChannel(io_timers, {Timer::PWM0, Timer::Channel4}, {GPIO::PortB, GPIO::Pin27}, Timer::TRGM_NotUsed),
-	initIOTimerChannel(io_timers, {Timer::PWM0, Timer::Channel5}, {GPIO::PortB, GPIO::Pin26}, Timer::TRGM_NotUsed),
-	initIOTimerChannel(io_timers, {Timer::PWM1, Timer::Channel0}, {GPIO::PortB, GPIO::Pin19}, Timer::TRGM_NotUsed),
-	initIOTimerChannel(io_timers, {Timer::PWM1, Timer::Channel1}, {GPIO::PortB, GPIO::Pin18}, Timer::TRGM_NotUsed),
+	initIOTimerChannel(io_timers, {Timer::PWM3, Timer::Channel2}, {GPIO::PortD, GPIO::Pin0}, Timer::TRGM_NotUsed),
+	initIOTimerChannel(io_timers, {Timer::PWM3, Timer::Channel3}, {GPIO::PortD, GPIO::Pin1}, Timer::TRGM_NotUsed),
+	initIOTimerChannel(io_timers, {Timer::PWM3, Timer::Channel4}, {GPIO::PortD, GPIO::Pin2}, Timer::TRGM_NotUsed),
+	initIOTimerChannel(io_timers, {Timer::PWM3, Timer::Channel7}, {GPIO::PortC, GPIO::Pin29}, Timer::TRGM_NotUsed),
+	initIOTimerChannel(io_timers, {Timer::PWM1, Timer::Channel11}, {GPIO::PortC, GPIO::Pin4}, Timer::TRGM_P11),
+	initIOTimerChannel(io_timers, {Timer::PWM1, Timer::Channel9}, {GPIO::PortC, GPIO::Pin5}, Timer::TRGM_P9),
+	initIOTimerChannel(io_timers, {Timer::PWM1, Timer::Channel8}, {GPIO::PortC, GPIO::Pin9}, Timer::TRGM_P8),
+	initIOTimerChannel(io_timers, {Timer::PWM1, Timer::Channel10}, {GPIO::PortC, GPIO::Pin8}, Timer::TRGM_P10),
 };
 
 /*
- * Bidirectional DShot sample timers, indexed by io_timers[] (not PWM number).
- * GPTMR0 is the NuttX timer and GPTMR1 is the PX4 HRT. UAVCAN owns
- * GPTMR2 channel 0; use its independent channel 1 for PWM0 capture.
- * PWM1 capture uses GPTMR3 channel 0. Each group samples PortB.
+ * Bidirectional DShot sample timers, indexed by io_timers[]: PWM1, PWM3.
+ * GPTMR0 is the NuttX timer and GPTMR1 is the PX4 HRT.
+ *
+ * PWM1 outputs 5-8 share PortC and support simultaneous telemetry capture.
+ * PWM3 outputs 1-3 use PortD, but output 4 uses PortC. The oversampling
+ * driver requires one GPIO port per PWM instance: use outputs 1-3 OR
+ * output 4 for bidirectional DShot, never both in the same configuration.
  */
 constexpr bdshot_sample_timer_t bdshot_sample_timers[MAX_IO_TIMERS] = {
-	{ HPM_GPTMR2_BASE, 1, clock_gptmr2, HPM_DMA_SRC_GPTMR2_1 }, /* PWM0: outputs 1-2 */
-	{ HPM_GPTMR3_BASE, 0, clock_gptmr3, HPM_DMA_SRC_GPTMR3_0 }, /* PWM1: outputs 3-4 */
+	{ HPM_GPTMR2_BASE, 0, clock_gptmr2, HPM_DMA_SRC_GPTMR2_0 }, /* PWM1: outputs 5-8 */
+	{ HPM_GPTMR3_BASE, 0, clock_gptmr3, HPM_DMA_SRC_GPTMR3_0 }, /* PWM3: outputs 1-4 */
 };
 
 constexpr io_timers_channel_mapping_t io_timers_channel_mapping =

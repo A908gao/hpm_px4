@@ -12,15 +12,15 @@
 	branch = main
 [submodule "src/drivers/gps/devices"]
 	path = src/drivers/gps/devices
-	url = https://github.com/PX4/PX4-GPSDrivers.git
-	branch = main
+	url = git@github.com:A908gao/hpm_px4.git
+	branch = submodule/gps-devices
 [submodule "platforms/nuttx/NuttX/nuttx"]
 	path = platforms/nuttx/NuttX/nuttx
-	url = ../nuttx.git
-	branch = feature/px4_nuttx_with_hpmsdk
+	url = git@github.com:A908gao/hpm_px4.git
+	branch = submodule/nuttx
 [submodule "platforms/nuttx/NuttX/apps"]
 	path = platforms/nuttx/NuttX/apps
-	url = ../nuttx_apps.git
+	url = https://github.com/hpmicro/nuttx_apps.git
 	branch = feature/px4_nuttx_apps
 [submodule "Tools/flightgear_bridge"]
 	path = Tools/simulation/flightgear/flightgear_bridge
@@ -40,8 +40,8 @@
 	branch = legacy
 [submodule "src/lib/crypto/monocypher"]
 	path = src/lib/crypto/monocypher
-	url = https://github.com/PX4/Monocypher.git
-	branch = px4
+	url = git@github.com:A908gao/hpm_px4.git
+	branch = submodule/monocypher
 [submodule "src/lib/events/libevents"]
 	path = src/lib/events/libevents
 	url = https://github.com/mavlink/libevents.git

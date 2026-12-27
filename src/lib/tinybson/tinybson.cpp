@@ -216,6 +216,17 @@ bson_decoder_next(bson_decoder_t decoder)
 		CODER_KILL(decoder, "read error on type byte");
 	}
 
+	// Erased storage starts with five 0xff bytes (length and first type).
+	// Check the signed byte before converting it to the platform's enum type.
+	if (tbyte == -1 && decoder->total_document_size == -1 && decoder->total_decoded_size == 5) {
+		decoder->dead = true;
+		return -ENODATA;
+	}
+
+	if (tbyte < 0) {
+		CODER_KILL(decoder, "invalid type byte");
+	}
+
 	decoder->node.type = (bson_type_t)tbyte;
 	decoder->pending = 0;
 
@@ -224,10 +235,6 @@ bson_decoder_next(bson_decoder_t decoder)
 	/* EOO is special; it has no name/data following */
 	if (decoder->node.type == BSON_EOO) {
 		decoder->node.name[0] = '\0';
-
-	} else if ((int)decoder->node.type == 0xff) { // indicates erased FLASH
-		decoder->dead = true;
-		return -ENODATA;
 
 	} else {
 

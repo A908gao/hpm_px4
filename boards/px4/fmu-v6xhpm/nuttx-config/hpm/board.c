@@ -9,19 +9,21 @@
 #include "hpm_pmp_drv.h"
 #include "hpm_sysctl_drv.h"
 #include "hpm_pcfg_drv.h"
-#include "hpm_gpio_drv.h"
-#include "hpm_femc_drv.h"
-#include "hpm_enet_drv.h"
+#include "hpm_usb_drv.h"
 #include "hpm_sdxc_drv.h"
 #include "hpm_sdxc_soc_drv.h"
 #include "hpm_pllctl_drv.h"
+#include "hpm_gpio_drv.h"
+#include "hpm_enet_drv.h"
+#include "hpm_interrupt.h"
+#include <nuttx/arch.h>
 
 /* Bounds supplied by the board linker script. */
 extern uint32_t __noncacheable_start__[];
 extern uint32_t __noncacheable_end__[];
 
 #if defined(FLASH_XIP) && FLASH_XIP
-__attribute__ ((section(".nor_cfg_option"), used)) const uint32_t option[4] = {0xfcf90002, 0x00000007, 0xE, 0x0};
+__attribute__ ((section(".nor_cfg_option"), used)) const uint32_t option[4] = {0xfcf90002, 0x00000007, 0x1000, 0x0};
 #endif
 
 #if defined(FLASH_UF2) && FLASH_UF2
@@ -64,25 +66,6 @@ void board_ungate_mchtmr_at_lp_mode(void)
     sysctl_set_cpu_lp_mode(HPM_SYSCTL, BOARD_RUNNING_CORE, cpu_lp_mode_ungate_cpu_clock);
 }
 
-void board_init_sdram_pins(void)
-{
-    init_femc_pins();
-}
-
-uint32_t board_init_femc_clock(void)
-{
-    clock_add_to_group(clock_femc, 0);
-
-    clock_set_source_divider(clock_femc, clk_src_pll2_clk0, 2U); /* 166Mhz */
-
-    return clock_get_frequency(clock_femc);
-}
-
-void board_delay_ms(uint32_t ms)
-{
-    clock_cpu_delay_ms(ms);
-}
-
 uint32_t board_init_i2c_clock(I2C_Type *ptr)
 {
     uint32_t freq = 0;
@@ -112,18 +95,27 @@ uint32_t board_init_uart_clock(UART_Type *ptr)
     if (ptr == HPM_UART0) {
         clock_add_to_group(clock_uart0, 0);
         freq = clock_get_frequency(clock_uart0);
+    } else if (ptr == HPM_UART1) {
+        clock_add_to_group(clock_uart1, 0);
+        freq = clock_get_frequency(clock_uart1);
+    } else if (ptr == HPM_UART2) {
+        clock_add_to_group(clock_uart2, 0);
+        freq = clock_get_frequency(clock_uart2);
+    } else if (ptr == HPM_UART3) {
+        clock_add_to_group(clock_uart3, 0);
+        freq = clock_get_frequency(clock_uart3);
+    } else if (ptr == HPM_UART5) {
+        clock_add_to_group(clock_uart5, 0);
+        freq = clock_get_frequency(clock_uart5);
     } else if (ptr == HPM_UART6) {
         clock_add_to_group(clock_uart6, 0);
         freq = clock_get_frequency(clock_uart6);
-    } else if (ptr == HPM_UART7) {
-        clock_add_to_group(clock_uart7, 0);
-        freq = clock_get_frequency(clock_uart7);
-    } else if (ptr == HPM_UART13) {
-        clock_add_to_group(clock_uart13, 0);
-        freq = clock_get_frequency(clock_uart13);
-    } else if (ptr == HPM_UART14) {
-        clock_add_to_group(clock_uart14, 0);
-        freq = clock_get_frequency(clock_uart14);
+    } else if (ptr == HPM_UART8) {
+        clock_add_to_group(clock_uart8, 0);
+        freq = clock_get_frequency(clock_uart8);
+    } else if (ptr == HPM_UART9) {
+        clock_add_to_group(clock_uart9, 0);
+        freq = clock_get_frequency(clock_uart9);
     } else {
         /* Not supported */
     }
@@ -139,6 +131,7 @@ uint32_t board_init_spi_clock(SPI_Type *ptr)
         clock_add_to_group(clock_spi1, 0);
         return clock_get_frequency(clock_spi1);
     } else if (ptr == HPM_SPI2) {
+        clock_set_source_divider(clock_spi2, clk_src_osc24m, 1);
         clock_add_to_group(clock_spi2, 0);
         return clock_get_frequency(clock_spi2);
     } else if (ptr == HPM_SPI3) {
@@ -151,9 +144,13 @@ uint32_t board_init_spi_clock(SPI_Type *ptr)
 
 void board_init_usb(USB_Type *ptr)
 {
+    init_usb_pins(ptr);
     if (ptr == HPM_USB0) {
-        init_usb_pins(ptr);
         clock_add_to_group(clock_usb0, 0);
+    } else if (ptr == HPM_USB0) {
+        clock_add_to_group(clock_usb1, 0);
+        /* USB1 not connect VBUS */
+        usb_phy_using_internal_vbus(HPM_USB1);
     }
 }
 
@@ -336,48 +333,85 @@ uint32_t board_init_can_clock(CAN_Type *ptr)
     return freq;
 }
 
-#ifdef INIT_EXT_RAM_FOR_DATA
-void _init_ext_ram(void)
+hpm_stat_t board_init_enet_ptp_clock(ENET_Type *ptr)
 {
-    uint32_t femc_clk_in_hz;
-    femc_config_t config = {0};
-    femc_sdram_config_t sdram_config = {0};
+	if (ptr == HPM_ENET0) {
+		clock_add_to_group(clock_ptp0, 0);
+		clock_set_source_divider(clock_ptp0, clk_src_pll1_clk1, 4);
+	} else {
+		return status_invalid_argument;
+	}
 
-    board_init_sdram_pins();
-    femc_clk_in_hz = board_init_femc_clock();
-    femc_default_config(HPM_FEMC, &config);
-    femc_init(HPM_FEMC, &config);
-
-    femc_get_typical_sdram_config(HPM_FEMC, &sdram_config);
-
-    sdram_config.bank_num = FEMC_SDRAM_BANK_NUM_4;
-    sdram_config.prescaler = 0x3;
-    sdram_config.burst_len_in_byte = 8;
-    sdram_config.auto_refresh_count_in_one_burst = 1;
-    sdram_config.col_addr_bits = BOARD_SDRAM_COLUMN_ADDR_BITS;
-    sdram_config.cas_latency = FEMC_SDRAM_CAS_LATENCY_3;
-
-    sdram_config.refresh_to_refresh_in_ns = 60;     /* Trc */
-    sdram_config.refresh_recover_in_ns = 60;        /* Trc */
-    sdram_config.act_to_precharge_in_ns = 42;       /* Tras */
-    sdram_config.act_to_rw_in_ns = 18;              /* Trcd */
-    sdram_config.precharge_to_act_in_ns = 18;       /* Trp */
-    sdram_config.act_to_act_in_ns = 12;             /* Trrd */
-    sdram_config.write_recover_in_ns = 12;          /* Twr/Tdpl */
-    sdram_config.self_refresh_recover_in_ns = 72;   /* Txsr */
-
-    sdram_config.cs = BOARD_SDRAM_CS;
-    sdram_config.base_address = BOARD_SDRAM_ADDRESS;
-    sdram_config.size_in_byte = BOARD_SDRAM_SIZE;
-    sdram_config.port_size = BOARD_SDRAM_PORT_SIZE;
-    sdram_config.refresh_count = BOARD_SDRAM_REFRESH_COUNT;
-    sdram_config.refresh_in_ms = BOARD_SDRAM_REFRESH_IN_MS;
-    sdram_config.delay_cell_disable = true;
-    sdram_config.delay_cell_value = 0;
-
-    femc_config_sdram(HPM_FEMC, femc_clk_in_hz, &sdram_config);
+	return status_success;
 }
-#endif
+
+hpm_stat_t board_init_enet_rmii_reference_clock(ENET_Type *ptr, bool internal)
+{
+	if (ptr != HPM_ENET0) {
+		return status_invalid_argument;
+	}
+
+	clock_add_to_group(clock_eth0, 0);
+
+	if (internal) {
+		if (pllctl_init_int_pll_with_freq(HPM_PLLCTL, PLLCTL_PLL_PLL2, 1000000000UL) == status_success) {
+			pllctl_set_div(HPM_PLLCTL, PLLCTL_PLL_PLL2, 1, 4);
+			clock_set_source_divider(clock_eth0, clk_src_pll2_clk1, 5);
+		} else {
+			return status_fail;
+		}
+	}
+
+	enet_rmii_enable_clock(ptr, internal);
+	return status_success;
+}
+
+hpm_stat_t board_init_enet_pins(ENET_Type *ptr)
+{
+	if (ptr != HPM_ENET0) {
+		return status_invalid_argument;
+	}
+
+	init_enet_pins(ptr);
+	gpio_set_pin_output_with_initial(HPM_GPIO0, GPIO_DO_GPIOC, 13, 1);
+	return status_success;
+}
+
+hpm_stat_t board_reset_enet_phy(ENET_Type *ptr)
+{
+	if (ptr != HPM_ENET0) {
+		return status_invalid_argument;
+	}
+
+	/* LAN8742A has no dedicated reset pin. Cycle VDD_3V3_ETH_EN on PC13. */
+	gpio_write_pin(HPM_GPIO0, GPIO_DO_GPIOC, 13, 0);
+	up_mdelay(10);
+	gpio_write_pin(HPM_GPIO0, GPIO_DO_GPIOC, 13, 1);
+	up_mdelay(50);
+	return status_success;
+}
+
+uint8_t board_get_enet_dma_pbl(ENET_Type *ptr)
+{
+	(void)ptr;
+	return enet_pbl_32;
+}
+
+hpm_stat_t board_enable_enet_irq(ENET_Type *ptr)
+{
+	if (ptr == HPM_ENET0) {
+		intc_m_enable_irq(IRQn_ENET0);
+		return status_success;
+	}
+
+	return status_invalid_argument;
+}
+
+hpm_stat_t board_disable_enet_irq(ENET_Type *ptr)
+{
+	(void)ptr;
+	return status_success;
+}
 
 uint32_t board_sd_configure_clock(SDXC_Type *ptr, uint32_t freq, bool need_inverse)
 {
@@ -425,133 +459,4 @@ uint32_t board_sd_configure_clock(SDXC_Type *ptr, uint32_t freq, bool need_inver
     } while (false);
 
     return actual_freq;
-}
-
-hpm_stat_t board_init_enet_rmii_reference_clock(ENET_Type *ptr, bool internal)
-{
-    clock_name_t eth_clk = (ptr == HPM_ENET0) ? clock_eth0 : clock_eth1;
-
-    /* Configure Enet clock to output reference clock */
-    clock_add_to_group(eth_clk, BOARD_RUNNING_CORE & 0x1);
-    if (internal) {
-        /* set pll output frequency at 1GHz */
-        if (pllctl_init_int_pll_with_freq(HPM_PLLCTL, PLLCTL_PLL_PLL2, 1000000000UL) == status_success) {
-            /* set pll2_clk1 output frequency at 250MHz from PLL2 divided by 4 */
-            pllctl_set_div(HPM_PLLCTL, PLLCTL_PLL_PLL2, 1, 4);
-            /* set eth clock frequency at 50MHz for enet0 */
-            clock_set_source_divider(eth_clk, clk_src_pll2_clk1, 5);
-        } else {
-            return status_fail;
-        }
-    }
-
-    enet_rmii_enable_clock(ptr, internal);
-
-    return status_success;
-}
-
-hpm_stat_t board_init_enet_pins(ENET_Type *ptr)
-{
-    init_enet_pins(ptr);
-
-    if (ptr == HPM_ENET1) {
-        gpio_set_pin_output_with_initial(BOARD_ENET_RMII_RST_GPIO, BOARD_ENET_RMII_RST_GPIO_INDEX, BOARD_ENET_RMII_RST_GPIO_PIN, 0);
-    } else {
-        return status_invalid_argument;
-    }
-
-    return status_success;
-}
-
-#if defined(CONFIG_HPM_ENET_PHY) && CONFIG_HPM_ENET_PHY
-static int board_enet_mdio_read(hpm_enet_phy_bd_info_t *info, int addr, uint16_t reg, uint16_t *val)
-{
-    return enet_read_phy((ENET_Type *)info->priv, addr, reg, val) == status_success ? 0 : -1;
-}
-#endif
-
-#if defined(CONFIG_HPM_ENET_PHY) && CONFIG_HPM_ENET_PHY
-static int board_enet_mdio_write(hpm_enet_phy_bd_info_t *info, int addr, uint16_t reg, uint16_t val)
-{
-    return enet_write_phy((ENET_Type *)info->priv, addr, reg, val) == status_success ? 0 : -1;
-}
-#endif
-
-#if defined(CONFIG_HPM_ENET_PHY) && CONFIG_HPM_ENET_PHY
-static void board_enet_phy_hw_init(hpm_enet_phy_dev_t *phydev)
-{
-    ENET_Type *ptr = (ENET_Type *)phydev->bd_info.priv;
-    board_init_enet_pins(ptr);
-#if defined(CONFIG_HPM_ENET_RGMII)
-    board_init_enet_rgmii_clock_delay(ptr);
-#elif defined(CONFIG_HPM_ENET_RMII)
-    board_init_enet_rmii_reference_clock(ptr,
-        phydev->bd_info.rmii.clk_src == HPM_ENET_PHY_REF_CLK_SRC_MAC);
-#endif
-}
-#endif
-
-#if defined(CONFIG_HPM_ENET_PHY) && CONFIG_HPM_ENET_PHY
-static void board_enet_phy_hw_reset(hpm_enet_phy_dev_t *phydev)
-{
-    ENET_Type *ptr = (ENET_Type *)phydev->bd_info.priv;
-
-    if (ptr == HPM_ENET1) {
-        gpio_write_pin(BOARD_ENET_RMII_RST_GPIO, BOARD_ENET_RMII_RST_GPIO_INDEX, BOARD_ENET_RMII_RST_GPIO_PIN, 0);
-        board_delay_ms(1);
-        gpio_write_pin(BOARD_ENET_RMII_RST_GPIO, BOARD_ENET_RMII_RST_GPIO_INDEX, BOARD_ENET_RMII_RST_GPIO_PIN, 1);
-    } else {
-        return;
-    }
-
-
-    /* Allow the PHY to settle before its ID is read. */
-    board_delay_ms(30);
-}
-#endif
-
-#if defined(CONFIG_HPM_ENET_PHY) && CONFIG_HPM_ENET_PHY
-hpm_stat_t board_enet_phy_get_bd_info(hpm_enet_phy_bd_info_t *info)
-{
-    if (info == NULL) {
-        return status_invalid_argument;
-    }
-    hpm_enet_phy_bd_info_init(info);
-    info->phy_addr = HPM_ENET_PHY_PHY_ADDR_AUTO;
-    info->ops.read = board_enet_mdio_read;
-    info->ops.write = board_enet_mdio_write;
-    info->ops.init = board_enet_phy_hw_init;
-    info->ops.reset = board_enet_phy_hw_reset;
-#if defined(CONFIG_HPM_ENET1)
-    info->priv = HPM_ENET1;
-#else
-    info->priv = HPM_ENET0;
-#endif
-#if defined(CONFIG_HPM_ENET_RGMII)
-    info->if_type = HPM_ENET_PHY_INTERFACE_RGMII;
-#else
-    info->if_type = HPM_ENET_PHY_INTERFACE_RMII;
-    info->rmii.clk_src = CONFIG_RMII_REFCLK ? HPM_ENET_PHY_REF_CLK_SRC_MAC : HPM_ENET_PHY_REF_CLK_SRC_PHY;
-#endif
-    return status_success;
-}
-#endif
-
-uint8_t board_get_enet_dma_pbl(ENET_Type *ptr)
-{
-    (void) ptr;
-    return enet_pbl_32;
-}
-
-hpm_stat_t board_enable_enet_irq(ENET_Type *ptr)
-{
-    if (ptr == HPM_ENET0) {
-        intc_m_enable_irq(IRQn_ENET0);
-    } else if (ptr == HPM_ENET1) {
-        intc_m_enable_irq(IRQn_ENET1);
-    } else {
-        return status_invalid_argument;
-    }
-
-    return status_success;
 }

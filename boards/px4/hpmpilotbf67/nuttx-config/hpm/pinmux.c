@@ -1,0 +1,89 @@
+/*
+ * Copyright (c) 2026 HPMicro
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ */
+
+#include "board.h"
+
+void init_uart_pins(UART_Type *ptr)
+{
+    if (ptr == HPM_UART0) {    /* Only for Console */
+        HPM_IOC->PAD[IOC_PAD_PY07].FUNC_CTL = IOC_PY07_FUNC_CTL_UART0_RXD;
+        HPM_IOC->PAD[IOC_PAD_PY06].FUNC_CTL = IOC_PY06_FUNC_CTL_UART0_TXD;
+        /* PY port IO needs to configure PIOC as well */
+        HPM_PIOC->PAD[IOC_PAD_PY07].FUNC_CTL = PIOC_PY07_FUNC_CTL_SOC_PY_07;
+        HPM_PIOC->PAD[IOC_PAD_PY06].FUNC_CTL = PIOC_PY06_FUNC_CTL_SOC_PY_06;
+    } else if (ptr == HPM_UART5) {
+        HPM_IOC->PAD[IOC_PAD_PD06].FUNC_CTL = IOC_PD06_FUNC_CTL_UART5_RXD;
+        HPM_IOC->PAD[IOC_PAD_PD07].FUNC_CTL = IOC_PD07_FUNC_CTL_UART5_TXD;
+    } else if (ptr == HPM_UART7) {
+        HPM_IOC->PAD[IOC_PAD_PE30].FUNC_CTL = IOC_PE30_FUNC_CTL_UART7_RXD;
+        HPM_IOC->PAD[IOC_PAD_PE31].FUNC_CTL = IOC_PE31_FUNC_CTL_UART7_TXD;
+    } else {
+        /* Unsupported UART instance */
+    }
+}
+
+void init_adc12_pins(void)
+{
+    /* PE14 ADC0 channel 0, PE16 channel 2, PE17 channel 3 */
+    HPM_IOC->PAD[IOC_PAD_PE14].FUNC_CTL = IOC_PAD_FUNC_CTL_ANALOG_MASK;
+    HPM_IOC->PAD[IOC_PAD_PE16].FUNC_CTL = IOC_PAD_FUNC_CTL_ANALOG_MASK;
+    HPM_IOC->PAD[IOC_PAD_PE17].FUNC_CTL = IOC_PAD_FUNC_CTL_ANALOG_MASK;
+}
+
+void init_adc16_pins(void)
+{
+}
+
+void init_usb_pins(USB_Type *ptr)
+{
+    ;
+}
+
+void init_sdxc_cmd_pin(SDXC_Type *ptr, bool open_drain, bool is_1v8)
+{
+    uint32_t cmd_func_ctl = IOC_PAD_FUNC_CTL_ALT_SELECT_SET(17) | IOC_PAD_FUNC_CTL_LOOP_BACK_SET(1);
+    uint32_t cmd_pad_ctl = IOC_PAD_PAD_CTL_MS_SET(is_1v8) | IOC_PAD_PAD_CTL_DS_SET(6) | IOC_PAD_PAD_CTL_PE_SET(1) |
+                           IOC_PAD_PAD_CTL_PS_SET(1);
+    if (open_drain) {
+        cmd_pad_ctl |= IOC_PAD_PAD_CTL_OD_MASK;
+    }
+
+    if (ptr == HPM_SDXC0) {
+        /* SDXC0.CMD */
+        HPM_IOC->PAD[IOC_PAD_PE22].FUNC_CTL = cmd_func_ctl;
+        HPM_IOC->PAD[IOC_PAD_PE22].PAD_CTL = cmd_pad_ctl;
+    }
+}
+
+void init_sdxc_clk_data_pins(SDXC_Type *ptr, uint32_t width, bool is_1v8)
+{
+    uint32_t func_ctl = IOC_PAD_FUNC_CTL_ALT_SELECT_SET(17);
+    uint32_t pad_ctl = IOC_PAD_PAD_CTL_MS_SET(is_1v8) | IOC_PAD_PAD_CTL_DS_SET(6) | IOC_PAD_PAD_CTL_PE_SET(1) |
+                       IOC_PAD_PAD_CTL_PS_SET(1);
+
+    if (ptr == HPM_SDXC0) {
+        /* SDXC0.CLK */
+        HPM_IOC->PAD[IOC_PAD_PE27].FUNC_CTL = func_ctl;
+        HPM_IOC->PAD[IOC_PAD_PE27].PAD_CTL = pad_ctl;
+
+        /* SDXC0.DATA0 */
+        HPM_IOC->PAD[IOC_PAD_PE26].FUNC_CTL = func_ctl;
+        HPM_IOC->PAD[IOC_PAD_PE26].PAD_CTL = pad_ctl;
+        if (width == 4) {
+            /* SDXC0.DATA1 */
+            HPM_IOC->PAD[IOC_PAD_PE21].FUNC_CTL = func_ctl;
+            HPM_IOC->PAD[IOC_PAD_PE21].PAD_CTL = pad_ctl;
+            /* SDXC0.DATA2 */
+            HPM_IOC->PAD[IOC_PAD_PE28].FUNC_CTL = func_ctl;
+            HPM_IOC->PAD[IOC_PAD_PE28].PAD_CTL = pad_ctl;
+            /* SDXC0.DATA3 */
+            HPM_IOC->PAD[IOC_PAD_PE23].FUNC_CTL = func_ctl;
+            HPM_IOC->PAD[IOC_PAD_PE23].PAD_CTL = pad_ctl;
+        }
+    }
+
+}

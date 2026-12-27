@@ -49,8 +49,10 @@
 void Ekf::controlGravityFusion(const imuSample &imu)
 {
 	// get raw accelerometer reading at delayed horizon and expected measurement noise (gaussian)
-	const Vector3f measurement = Vector3f(imu.delta_vel / imu.delta_vel_dt - _state.accel_bias).unit();
-	const float measurement_var = math::max(sq(_params.gravity_noise), sq(0.01f));
+	const Vector3f accel = imu.delta_vel / imu.delta_vel_dt - _state.accel_bias;
+	const Vector3f measurement = accel.unit();
+	float measurement_var = math::max(sq(_params.gravity_noise), sq(0.01f));
+	float innovation_gate = 0.25f;
 
 	const float upper_accel_limit = CONSTANTS_ONE_G * 1.1f;
 	const float lower_accel_limit = CONSTANTS_ONE_G * 0.9f;
@@ -61,6 +63,22 @@ void Ekf::controlGravityFusion(const imuSample &imu)
 	_control_status.flags.gravity_vector = (_params.imu_ctrl & static_cast<int32_t>(ImuCtrl::GravityVector))
 					       && (accel_lpf_norm_good || _control_status.flags.vehicle_at_rest)
 					       && !isHorizontalAidingActive();
+
+	// Default gravity noise is 1 g0 and the gate is 0.25, so a stationary tilt
+	// error corrects at about 0.1 deg/s and errors above ~15 deg are rejected.
+	// At rest the accelerometer is a direct gravity observation.
+	const float accel_norm = accel.norm();
+	const Vector3f gyro = imu.delta_ang / imu.delta_ang_dt - _state.gyro_bias;
+	const float gyro_rate = gyro.norm();
+	const bool stationary_gravity = _control_status.flags.vehicle_at_rest
+					&& (accel_norm > lower_accel_limit)
+					&& (accel_norm < upper_accel_limit)
+					&& (gyro_rate < math::radians(20.f));
+
+	if (stationary_gravity) {
+		measurement_var = sq(0.10f);
+		innovation_gate = 15.f;
+	}
 
 	// calculate kalman gains and innovation variances
 	Vector3f innovation = _state.quat_nominal.rotateVectorInverse(Vector3f(0.f, 0.f, -1.f)) - measurement;
@@ -76,7 +94,7 @@ void Ekf::controlGravityFusion(const imuSample &imu)
 			      Vector3f{measurement_var, measurement_var, measurement_var}, // observation variance
 			      innovation,                                                  // innovation
 			      innovation_variance,                                         // innovation variance
-			      0.25f);                                                      // innovation gate
+			      innovation_gate);                                            // innovation gate
 
 	// update the states and covariance using sequential fusion
 	for (uint8_t index = 0; index <= 2; index++) {

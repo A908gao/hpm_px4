@@ -50,7 +50,9 @@
 
 #include <drivers/drv_hrt.h>
 
+#ifndef MAX
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
+#endif
 
 typedef struct sdb_config {
 	int num_runs; ///< number of runs

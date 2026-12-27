@@ -1,0 +1,6 @@
+#!/bin/sh
+#
+# HPMicro hpmpilotbf67 board sensors init
+#------------------------------------------------------------------------------
+board_adc start
+icm20608g -s -b 1 start

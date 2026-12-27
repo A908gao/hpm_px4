@@ -52,7 +52,7 @@ static constexpr wq_config_t rate_ctrl{"wq:rate_ctrl", 3150, 0}; // PX4 inner lo
 
 static constexpr wq_config_t SPI0{"wq:SPI0", 2600, -1};
 static constexpr wq_config_t SPI1{"wq:SPI1", 2392, -2};
-static constexpr wq_config_t SPI2{"wq:SPI2", 2392, -3};
+static constexpr wq_config_t SPI2{"wq:SPI2", 3200, -3};
 static constexpr wq_config_t SPI3{"wq:SPI3", 2392, -4};
 static constexpr wq_config_t SPI4{"wq:SPI4", 2392, -5};
 static constexpr wq_config_t SPI5{"wq:SPI5", 2392, -6};

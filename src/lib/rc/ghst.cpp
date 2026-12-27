@@ -64,7 +64,9 @@
 #include "ghst.hpp"
 #include "common_rc.h"
 
+#ifndef MIN
 #define MIN(a,b) (((a)<(b))?(a):(b))
+#endif
 
 #define GHST_FRAME_PAYLOAD_SIZE_TELEMETRY	(10U)
 #define GHST_FRAME_CRC_SIZE			(1U)
